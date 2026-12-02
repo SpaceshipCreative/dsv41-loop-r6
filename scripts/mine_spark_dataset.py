@@ -26,6 +26,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -1203,12 +1205,16 @@ class JudgeClient:
         model: str = DEFAULT_JUDGE_MODEL,
         api_base: str | None = None,
         timeout: float = 60.0,
+        reasoning_effort: str = "",
+        max_retries: int = 3,
     ) -> None:
         self.provider = str(provider).lower().strip()
         if self.provider not in JUDGE_PROVIDERS:
             raise ValueError(f"unsupported judge provider {provider!r}")
         self.model = str(model)
         self.timeout = float(timeout)
+        self.reasoning_effort = str(reasoning_effort or "").strip().lower()
+        self.max_retries = max(0, int(max_retries))
         if self.provider == "gemini":
             self.api_base = (
                 api_base or os.environ.get("GEMINI_API_BASE") or DEFAULT_GEMINI_BASE
@@ -1251,7 +1257,7 @@ class JudgeClient:
             if not self.api_key:
                 raise RuntimeError("OPENAI_API_KEY environment variable is required")
             url = f"{self.api_base}/chat/completions"
-            payload = {
+            payload: dict[str, Any] = {
                 "model": self.model,
                 "temperature": 0.0,
                 "response_format": {"type": "json_object"},
@@ -1260,6 +1266,8 @@ class JudgeClient:
                     {"role": "user", "content": user_prompt},
                 ],
             }
+            if self.reasoning_effort:
+                payload["reasoning"] = {"effort": self.reasoning_effort}
             return urllib.request.Request(
                 url,
                 data=json.dumps(payload).encode("utf-8"),
@@ -1284,11 +1292,28 @@ class JudgeClient:
         return str((choices[0].get("message") or {}).get("content", ""))
 
     def query_json(self, system_prompt: str, user_prompt: str) -> dict[str, Any]:
-        req = self._build_request(system_prompt, user_prompt)
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-        text = self._extract_response_text(body)
-        return _parse_json_object(text)
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            req = self._build_request(system_prompt, user_prompt)
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                text = self._extract_response_text(body)
+                return _parse_json_object(text)
+            except urllib.error.HTTPError as exc:
+                last_exc = exc
+                if exc.code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
+                    time.sleep(min(2.0 * (2**attempt), 15.0))
+                    continue
+                raise
+            except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+                last_exc = exc
+                if attempt < self.max_retries:
+                    time.sleep(min(1.5 * (2**attempt), 10.0))
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
 
     def pinpoint_first_error_span(
         self,
@@ -1664,12 +1689,15 @@ def _finalize_boundary_outcome(
         and pinpoint_errors
         and fail_comp is not None
     ):
-        error_span = judge.pinpoint_first_error_span(
-            problem=prompt,
-            passing_trace=win_comp,
-            failing_trace=fail_comp,
-            test_stderr=fail_err,
-        )
+        try:
+            error_span = judge.pinpoint_first_error_span(
+                problem=prompt,
+                passing_trace=win_comp,
+                failing_trace=fail_comp,
+                test_stderr=fail_err,
+            )
+        except Exception:
+            error_span = None
 
     out_record: dict[str, Any] = {
         "question_id": qid,
@@ -1738,9 +1766,12 @@ def select_boundary_hard_winner(
             )
             if ok:
                 if judge is not None and judge.provider != "none" and filter_lucky_pass:
-                    chk = judge.check_lucky_pass(
-                        problem=prompt, passing_trace=comp, code=code
-                    )
+                    try:
+                        chk = judge.check_lucky_pass(
+                            problem=prompt, passing_trace=comp, code=code
+                        )
+                    except Exception:
+                        chk = {"is_lucky_pass": False}
                     if chk.get("is_lucky_pass"):
                         failing.append(
                             (len(comp), comp, code, f"lucky_pass:{chk.get('reason', '')}")
@@ -1930,9 +1961,14 @@ def mine_dataset(
     judge_provider: str = "none",
     judge_model: str = DEFAULT_JUDGE_MODEL,
     judge_api_base: str | None = None,
+    judge_reasoning_effort: str = "",
+    filter_lucky_pass: bool = True,
     hint_retry_zero_pass: bool = False,
     synthetic_multihop_ratio: float = 0.0,
     seed: int = 42,
+    resume: bool = False,
+    max_kept: int = 0,
+    log_every: int = 25,
     dry_run: bool = False,
 ) -> dict[str, int]:
     """End-to-end Best-of-N hard-boundary multi-language / multi-domain mining pipeline."""
@@ -1976,16 +2012,46 @@ def mine_dataset(
             "max_pass": eff_max_pass,
         }
 
+    out_path = Path(output_jsonl)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    seen_path = out_path.with_suffix(out_path.suffix + ".seen.txt")
+    seen_ids: set[str] = set()
+    existing_kept = 0
+    if resume:
+        if seen_path.is_file():
+            seen_ids = {ln.strip() for ln in seen_path.read_text(encoding="utf-8").splitlines() if ln.strip()}
+        if out_path.is_file():
+            for ln in out_path.read_text(encoding="utf-8").splitlines():
+                if ln.strip():
+                    existing_kept += 1
+                    try:
+                        seen_ids.add(str(json.loads(ln).get("question_id", "")))
+                    except Exception:
+                        pass
+        clean_prompts = [r for r in clean_prompts if str(r.get("question_id", "unknown")) not in seen_ids]
+    else:
+        if seen_path.exists():
+            seen_path.unlink()
+
     judge = (
         JudgeClient(
-            provider=judge_provider, model=judge_model, api_base=judge_api_base
+            provider=judge_provider,
+            model=judge_model,
+            api_base=judge_api_base,
+            reasoning_effort=judge_reasoning_effort,
         )
         if judge_provider != "none"
         else None
     )
 
+    stop_event = threading.Event()
+    if max_kept > 0 and existing_kept >= max_kept:
+        stop_event.set()
+
     def _process_one(rec: dict[str, Any]) -> MinedOutcome:
         qid = str(rec.get("question_id", "unknown"))
+        if stop_event.is_set():
+            return MinedOutcome(qid, 0, k, False, "skipped_max_kept")
         prompt_text = _extract_prompt_text(rec)
         rec_lang = str(rec.get("language") or lang).lower().strip()
         try:
@@ -2047,7 +2113,6 @@ def mine_dataset(
 
             if eff_mode == "mc_shuffled":
                 perms = build_shuffled_mc_prompts(rec, num_perms=mc_perms, seed=seed)
-                # Sample k runs per permutation; run i passes only if consistent across ALL perms
                 per_perm_samples: list[list[str]] = [
                     sample_completions_openai(
                         server=server,
@@ -2112,6 +2177,7 @@ def mine_dataset(
                 cpp_sanitize=cpp_sanitize,
                 effort=effort,
                 judge=judge,
+                filter_lucky_pass=filter_lucky_pass,
             )
             if (
                 not outcome.kept
@@ -2120,11 +2186,14 @@ def mine_dataset(
                 and judge is not None
                 and outcome.record is not None
             ):
-                hint = judge.generate_conceptual_hint(
-                    problem=prompt_text,
-                    failing_trace=outcome.record["failing_trace"],
-                    test_stderr=outcome.record["test_stderr"],
-                )
+                try:
+                    hint = judge.generate_conceptual_hint(
+                        problem=prompt_text,
+                        failing_trace=outcome.record["failing_trace"],
+                        test_stderr=outcome.record["test_stderr"],
+                    )
+                except Exception:
+                    hint = ""
                 if hint:
                     retry_comps = sample_completions_openai(
                         server=server,
@@ -2149,6 +2218,7 @@ def mine_dataset(
                         cpp_sanitize=cpp_sanitize,
                         effort=effort,
                         judge=judge,
+                        filter_lucky_pass=filter_lucky_pass,
                         hint_assisted=True,
                     )
                     if retry_out.kept and retry_out.record is not None:
@@ -2158,44 +2228,78 @@ def mine_dataset(
         except Exception as exc:  # pragma: no cover - defensive runtime guard
             return MinedOutcome(qid, 0, k, False, f"error:{exc}")
 
-    kept_records: list[dict[str, Any]] = []
+    kept_count = existing_kept
     too_hard = 0
     too_easy = 0
     hint_recovered = 0
     errors = 0
+    processed = 0
+    t_start = time.monotonic()
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
-        for outcome in ex.map(_process_one, clean_prompts):
-            if outcome.kept and outcome.record is not None:
-                kept_records.append(outcome.record)
-                if outcome.record.get("hint_assisted"):
-                    hint_recovered += 1
-            elif outcome.reason.startswith("too_hard"):
-                too_hard += 1
-            elif outcome.reason.startswith("too_easy"):
-                too_easy += 1
-            else:
-                errors += 1
+    file_mode = "a" if resume else "w"
+    with out_path.open(file_mode, encoding="utf-8") as out_fh, seen_path.open(
+        "a", encoding="utf-8"
+    ) as seen_fh:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
+            futures: list[concurrent.futures.Future[MinedOutcome]] = []
+            for rec in clean_prompts:
+                futures.append(ex.submit(_process_one, rec))
+            for fut in concurrent.futures.as_completed(futures):
+                outcome = fut.result()
+                if outcome.reason == "skipped_max_kept":
+                    continue
+                processed += 1
+                seen_fh.write(f"{outcome.question_id}\n")
+                seen_fh.flush()
+                if outcome.kept and outcome.record is not None:
+                    out_fh.write(json.dumps(outcome.record, ensure_ascii=False) + "\n")
+                    out_fh.flush()
+                    kept_count += 1
+                    if outcome.record.get("hint_assisted"):
+                        hint_recovered += 1
+                    if max_kept > 0 and kept_count >= max_kept:
+                        stop_event.set()
+                elif outcome.reason.startswith("too_hard"):
+                    too_hard += 1
+                elif outcome.reason.startswith("too_easy"):
+                    too_easy += 1
+                else:
+                    errors += 1
+                if log_every > 0 and processed % int(log_every) == 0:
+                    dt = max(1e-3, time.monotonic() - t_start)
+                    print(
+                        json.dumps(
+                            {
+                                "progress": f"{processed}/{len(clean_prompts)}",
+                                "mode": eff_mode,
+                                "kept": kept_count,
+                                "too_hard": too_hard,
+                                "too_easy": too_easy,
+                                "errors": errors,
+                                "elapsed_s": round(dt, 1),
+                                "prompts_per_min": round(processed * 60.0 / dt, 2),
+                            }
+                        ),
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
-    synth_added = 0
-    ratio = float(synthetic_multihop_ratio)
-    if ratio > 0.0 and kept_records:
-        n_synth = max(1, int(round(len(kept_records) * ratio / max(1.0 - ratio, 1e-6))))
-        synth_rows = generate_synthetic_multihop_rows(n_synth, seed=seed)
-        kept_records.extend(synth_rows)
-        synth_added = len(synth_rows)
-
-    out_path = Path(output_jsonl)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8") as fh:
-        for rec in kept_records:
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        synth_added = 0
+        ratio = float(synthetic_multihop_ratio)
+        if ratio > 0.0 and kept_count > 0:
+            n_synth = max(1, int(round(kept_count * ratio / max(1.0 - ratio, 1e-6))))
+            synth_rows = generate_synthetic_multihop_rows(n_synth, seed=seed)
+            for srec in synth_rows:
+                out_fh.write(json.dumps(srec, ensure_ascii=False) + "\n")
+            out_fh.flush()
+            kept_count += len(synth_rows)
+            synth_added = len(synth_rows)
 
     return {
         "total_input": len(prompts),
         "contaminated": contaminated,
         "eligible": len(clean_prompts),
-        "kept": len(kept_records),
+        "kept": kept_count,
         "synthetic_added": synth_added,
         "hint_recovered": hint_recovered,
         "too_hard": too_hard,
@@ -2257,9 +2361,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=os.environ.get("R6_JUDGE_MODEL", DEFAULT_JUDGE_MODEL),
     )
     p.add_argument("--judge-api-base", type=str, default=None)
+    p.add_argument(
+        "--judge-reasoning-effort",
+        type=str,
+        default="",
+        help="Optional reasoning effort passed to OpenAI/OpenRouter judge (e.g. minimal|low|medium).",
+    )
+    p.add_argument(
+        "--no-lucky-pass-check",
+        action="store_true",
+        help="Skip per-candidate lucky-pass judge check (still pinpoints REDI error spans on kept rows).",
+    )
     p.add_argument("--hint-retry-zero-pass", action="store_true")
     p.add_argument("--synthetic-multihop-ratio", type=float, default=0.12)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--resume", action="store_true", help="Resume from existing output_jsonl + .seen.txt.")
+    p.add_argument("--max-kept", type=int, default=0, help="Stop once N kept rows are collected (0 = unlimited).")
+    p.add_argument("--log-every", type=int, default=25, help="Emit stderr progress every N prompts.")
     p.add_argument("--dry-run", action="store_true")
     return p
 
@@ -2298,9 +2416,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         judge_provider=args.judge_provider,
         judge_model=args.judge_model,
         judge_api_base=args.judge_api_base,
+        judge_reasoning_effort=args.judge_reasoning_effort,
+        filter_lucky_pass=not args.no_lucky_pass_check,
         hint_retry_zero_pass=args.hint_retry_zero_pass,
         synthetic_multihop_ratio=args.synthetic_multihop_ratio,
         seed=args.seed,
+        resume=args.resume,
+        max_kept=args.max_kept,
+        log_every=args.log_every,
         dry_run=args.dry_run,
     )
     print(json.dumps(stats, indent=2))
