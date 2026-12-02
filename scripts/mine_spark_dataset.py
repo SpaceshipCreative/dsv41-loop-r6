@@ -271,7 +271,7 @@ def build_ts_commands(
         ]
         type_roots = os.environ.get("TS_TYPE_ROOTS", "").strip()
         if type_roots:
-            typecheck_cmd.extend(["--typeRoots", type_roots])
+            typecheck_cmd.extend(["--typeRoots", type_roots, "--types", "node"])
         typecheck_cmd.append(str(src_path))
     if runner_bin is not None:
         runner = runner_bin
