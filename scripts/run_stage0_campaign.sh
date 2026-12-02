@@ -21,7 +21,8 @@ SERVER="${SERVER:-http://100.112.77.98:8888/v1}"
 MODEL="${MODEL:-deepseek-v4.1-flash}"
 JUDGE_PROVIDER="${JUDGE_PROVIDER:-openai}"
 JUDGE_API_BASE="${JUDGE_API_BASE:-https://openrouter.ai/api/v1}"
-JUDGE_MODEL="${JUDGE_MODEL:-google/gemini-4-neon}"
+JUDGE_VERIFIABLE_MODEL="${JUDGE_VERIFIABLE_MODEL:-google/gemini-3.8-flash}"
+JUDGE_RUBRIC_MODEL="${JUDGE_RUBRIC_MODEL:-google/gemini-4-neon}"
 JUDGE_EFFORT="${JUDGE_EFFORT:-low}"
 
 export PATH="$CAMPAIGN_DIR/node_tools/node_modules/.bin:$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
@@ -47,7 +48,6 @@ COMMON_ARGS=(
   --exclude-jsonl "${EXCLUDE_JSONL}"
   --judge-provider "${JUDGE_PROVIDER}"
   --judge-api-base "${JUDGE_API_BASE}"
-  --judge-model "${JUDGE_MODEL}"
   --judge-reasoning-effort "${JUDGE_EFFORT}"
   --no-lucky-pass-check
   --resume
@@ -56,13 +56,14 @@ COMMON_ARGS=(
 
 run_domain() {
   local name="$1"
-  shift
-  echo "=== [$(date -u +%Y-%m-%dT%H:%M:%SZ)] Starting Stage-0 domain: ${name} ===" | tee -a "${LOG_DIR}/stage0_master.log"
-  "${PYTHON}" "${MINER}" "${COMMON_ARGS[@]}" "$@" 2>&1 | tee -a "${LOG_DIR}/stage0_${name}.log"
+  local jmodel="$2"
+  shift 2
+  echo "=== [$(date -u +%Y-%m-%dT%H:%M:%SZ)] Starting Stage-0 domain: ${name} (judge=${jmodel}) ===" | tee -a "${LOG_DIR}/stage0_master.log"
+  "${PYTHON}" "${MINER}" "${COMMON_ARGS[@]}" --judge-model "${jmodel}" "$@" 2>&1 | tee -a "${LOG_DIR}/stage0_${name}.log"
 }
 
 # 1. Multi-language coding (28%: Python 60%, C++20 15%, TS 15%, Rust 5%, SQL 5%)
-run_domain "coding" \
+run_domain "coding" "${JUDGE_VERIFIABLE_MODEL}" \
   --input-jsonl "${POOLS_DIR}/coding_all.jsonl" \
   --output-jsonl "${MINED_DIR}/coding.jsonl" \
   --save-retention-jsonl "${RET_JSONL}" \
@@ -72,7 +73,7 @@ run_domain "coding" \
   --max-kept "${TARGET_CODING:-140}"
 
 # 2. Math (18%: DAPO-Math-17k, OpenR1-Math-220k, Omni-MATH)
-run_domain "math" \
+run_domain "math" "${JUDGE_VERIFIABLE_MODEL}" \
   --input-jsonl "${POOLS_DIR}/math.jsonl" \
   --output-jsonl "${MINED_DIR}/math.jsonl" \
   --save-retention-jsonl "${RET_JSONL}" \
@@ -82,7 +83,7 @@ run_domain "math" \
   --max-kept "${TARGET_MATH:-90}"
 
 # 3. Graduate STEM / Law / Med / Logic (14%: SuperGPQA, MMLU-Pro, shuffled MC)
-run_domain "stem_mc" \
+run_domain "stem_mc" "${JUDGE_VERIFIABLE_MODEL}" \
   --input-jsonl "${POOLS_DIR}/stem_mc.jsonl" \
   --output-jsonl "${MINED_DIR}/stem_mc.jsonl" \
   --save-retention-jsonl "${RET_JSONL}" \
@@ -91,8 +92,8 @@ run_domain "stem_mc" \
   --synthetic-multihop-ratio 0.0 \
   --max-kept "${TARGET_STEM:-70}"
 
-# 4a. Hermes Agent Tool Replay (7%)
-run_domain "hermes_tool" \
+# 4a. Hermes Agent Tool Replay (7%, judged by Gemini 4 Neon)
+run_domain "hermes_tool" "${JUDGE_RUBRIC_MODEL}" \
   --input-jsonl "${POOLS_DIR}/hermes_tool.jsonl" \
   --output-jsonl "${MINED_DIR}/hermes_tool.jsonl" \
   --mode hermes_tool_replay --k 4 \
@@ -101,7 +102,7 @@ run_domain "hermes_tool" \
   --max-kept "${TARGET_HERMES:-40}"
 
 # 4b. Strict Constraints / IFEval-hard (4%)
-run_domain "constraints" \
+run_domain "constraints" "${JUDGE_VERIFIABLE_MODEL}" \
   --input-jsonl "${POOLS_DIR}/constraints.jsonl" \
   --output-jsonl "${MINED_DIR}/constraints.jsonl" \
   --save-retention-jsonl "${RET_JSONL}" \
@@ -111,7 +112,7 @@ run_domain "constraints" \
   --max-kept "${TARGET_CONSTRAINTS:-25}"
 
 # 5. Long-context (6k-20k tok) multi-hop synthesis (LongBench-v2, low concurrency for 16 GiB KV)
-run_domain "longctx_mc" \
+run_domain "longctx_mc" "${JUDGE_VERIFIABLE_MODEL}" \
   --input-jsonl "${POOLS_DIR}/longctx_mc.jsonl" \
   --output-jsonl "${MINED_DIR}/longctx_mc.jsonl" \
   --mode mc_shuffled --mc-perms 2 --k 4 --min-pass 1 --max-pass 3 \
@@ -120,7 +121,7 @@ run_domain "longctx_mc" \
   --max-kept "${TARGET_LONGCTX:-25}"
 
 # 6. Gemini-4-Neon Rubric Open-Ended Reasoning & Code Audit (10%)
-run_domain "nonverifiable" \
+run_domain "nonverifiable" "${JUDGE_RUBRIC_MODEL}" \
   --input-jsonl "${POOLS_DIR}/nonverifiable.jsonl" \
   --output-jsonl "${MINED_DIR}/nonverifiable.jsonl" \
   --mode non_verifiable --k 2 \

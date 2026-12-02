@@ -1345,18 +1345,27 @@ class JudgeClient:
             "Respond strictly as JSON with keys: char_start (int), char_end (int), "
             "excerpt (str), reason (str)."
         )
+        # Keep failing_trace tail window if overly long while preserving exact offsets
+        n = len(failing_trace)
+        max_fail_chars = 6000
+        offset = max(0, n - max_fail_chars)
+        fail_view = failing_trace[offset:]
+        prob_view = problem[:2500]
+        pass_view = passing_trace[:3500]
         usr_p = (
-            f"Problem:\n{problem}\n\n"
-            f"Reference passing trace:\n{passing_trace}\n\n"
-            f"Failing trace (len={len(failing_trace)}):\n{failing_trace}\n\n"
-            f"Test stderr:\n{test_stderr}\n"
+            f"Problem:\n{prob_view}\n\n"
+            f"Reference passing trace:\n{pass_view}\n\n"
+            f"Failing trace (len={len(fail_view)}):\n{fail_view}\n\n"
+            f"Test stderr:\n{test_stderr[:1000]}\n"
         )
         raw = self.query_json(sys_p, usr_p)
-        n = len(failing_trace)
-        start = max(0, min(int(raw.get("char_start", 0)), n))
-        end = max(start, min(int(raw.get("char_end", n)), n))
+        start = max(0, min(int(raw.get("char_start", 0)) + offset, n))
+        end = max(start, min(int(raw.get("char_end", len(fail_view))) + offset, n))
         excerpt = str(raw.get("excerpt", ""))
-        if excerpt and (start == end) and excerpt in failing_trace:
+        if excerpt and excerpt in failing_trace:
+            start = failing_trace.index(excerpt)
+            end = start + len(excerpt)
+        elif excerpt and (start == end) and excerpt in failing_trace:
             start = failing_trace.index(excerpt)
             end = start + len(excerpt)
         return {
