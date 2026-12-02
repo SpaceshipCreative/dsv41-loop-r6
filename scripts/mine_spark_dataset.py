@@ -256,11 +256,23 @@ def build_ts_commands(
 ) -> tuple[list[str] | None, list[str]]:
     """Build optional ``tsc --noEmit`` type-check command and TS execution command."""
     tsc = tsc_bin if tsc_bin is not None else shutil.which("tsc")
-    typecheck_cmd = (
-        [tsc, "--noEmit", "--target", "ES2022", "--moduleResolution", "node", str(src_path)]
-        if tsc
-        else None
-    )
+    typecheck_cmd: list[str] | None = None
+    if tsc:
+        typecheck_cmd = [
+            tsc,
+            "--noEmit",
+            "--target",
+            "ES2022",
+            "--module",
+            "nodenext",
+            "--moduleResolution",
+            "nodenext",
+            "--skipLibCheck",
+        ]
+        type_roots = os.environ.get("TS_TYPE_ROOTS", "").strip()
+        if type_roots:
+            typecheck_cmd.extend(["--typeRoots", type_roots])
+        typecheck_cmd.append(str(src_path))
     if runner_bin is not None:
         runner = runner_bin
     else:
@@ -272,6 +284,10 @@ def build_ts_commands(
         )
     run_cmd = [runner, str(src_path)]
     return typecheck_cmd, run_cmd
+
+
+def _normalize_stdout(text: str) -> str:
+    return "\n".join(line.rstrip() for line in text.replace("\r\n", "\n").strip().splitlines())
 
 
 def _run_stdin_stdout_cases(
@@ -286,7 +302,7 @@ def _run_stdin_stdout_cases(
         return False, "no_test_cases"
     for idx, case in enumerate(cases):
         inp = str(case.get("input", ""))
-        exp = str(case.get("output", "")).strip()
+        exp = _normalize_stdout(str(case.get("output", "")))
         try:
             proc = subprocess.run(
                 list(cmd),
@@ -303,7 +319,7 @@ def _run_stdin_stdout_cases(
             err = (proc.stderr or proc.stdout or "").strip()
             tail = err.splitlines()[-1] if err else f"exit_{proc.returncode}"
             return False, f"runtime_error_case_{idx}: {tail}"
-        got = proc.stdout.strip()
+        got = _normalize_stdout(proc.stdout)
         if got != exp:
             return False, f"wrong_answer_case_{idx}: expected={exp!r} got={got!r}"
     return True, "ok"
@@ -1673,7 +1689,22 @@ def _finalize_boundary_outcome(
         )
         return MinedOutcome(qid, n_pass, total, False, "too_hard_0_or_below_min_pass", fail_rec)
     if n_pass > int(max_pass):
-        return MinedOutcome(qid, n_pass, total, False, "too_easy_above_max_pass")
+        passing.sort(key=lambda item: (item[0], item[1]))
+        easy_rec = (
+            {
+                "question_id": qid,
+                "mode": mode,
+                "prompt": prompt,
+                "completion": passing[0][1],
+                "effort": effort,
+                "passed": n_pass,
+                "k": total,
+                "p_pass_t1": round(n_pass / float(max(1, total)), 4),
+            }
+            if passing
+            else None
+        )
+        return MinedOutcome(qid, n_pass, total, False, "too_easy_above_max_pass", easy_rec)
 
     passing.sort(key=lambda item: (item[0], item[1]))
     failing.sort(key=lambda item: (item[0], item[1]))
@@ -1969,6 +2000,7 @@ def mine_dataset(
     resume: bool = False,
     max_kept: int = 0,
     log_every: int = 25,
+    save_retention_jsonl: str | Path | None = None,
     dry_run: bool = False,
 ) -> dict[str, int]:
     """End-to-end Best-of-N hard-boundary multi-language / multi-domain mining pipeline."""
@@ -2237,9 +2269,15 @@ def mine_dataset(
     t_start = time.monotonic()
 
     file_mode = "a" if resume else "w"
-    with out_path.open(file_mode, encoding="utf-8") as out_fh, seen_path.open(
-        "a", encoding="utf-8"
-    ) as seen_fh:
+    ret_fh = None
+    if save_retention_jsonl is not None:
+        rp = Path(save_retention_jsonl)
+        rp.parent.mkdir(parents=True, exist_ok=True)
+        ret_fh = rp.open("a" if resume else "w", encoding="utf-8")
+    try:
+      with out_path.open(file_mode, encoding="utf-8") as out_fh, seen_path.open(
+          "a", encoding="utf-8"
+      ) as seen_fh:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
             futures: list[concurrent.futures.Future[MinedOutcome]] = []
             for rec in clean_prompts:
@@ -2263,6 +2301,9 @@ def mine_dataset(
                     too_hard += 1
                 elif outcome.reason.startswith("too_easy"):
                     too_easy += 1
+                    if ret_fh is not None and outcome.record is not None:
+                        ret_fh.write(json.dumps(outcome.record, ensure_ascii=False) + "\n")
+                        ret_fh.flush()
                 else:
                     errors += 1
                 if log_every > 0 and processed % int(log_every) == 0:
@@ -2294,6 +2335,9 @@ def mine_dataset(
             out_fh.flush()
             kept_count += len(synth_rows)
             synth_added = len(synth_rows)
+    finally:
+        if ret_fh is not None:
+            ret_fh.close()
 
     return {
         "total_input": len(prompts),
@@ -2378,6 +2422,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--resume", action="store_true", help="Resume from existing output_jsonl + .seen.txt.")
     p.add_argument("--max-kept", type=int, default=0, help="Stop once N kept rows are collected (0 = unlimited).")
     p.add_argument("--log-every", type=int, default=25, help="Emit stderr progress every N prompts.")
+    p.add_argument(
+        "--save-retention-jsonl",
+        type=Path,
+        default=None,
+        help="Optional JSONL to save easy (too_easy) T=1 passing traces as HaltProbe retention anchors.",
+    )
     p.add_argument("--dry-run", action="store_true")
     return p
 
@@ -2424,6 +2474,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         resume=args.resume,
         max_kept=args.max_kept,
         log_every=args.log_every,
+        save_retention_jsonl=args.save_retention_jsonl,
         dry_run=args.dry_run,
     )
     print(json.dumps(stats, indent=2))
