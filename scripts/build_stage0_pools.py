@@ -547,10 +547,10 @@ def build_longctx_pool(dec: Decontaminator, *, n_total: int, seed: int) -> list[
             for c in ("A", "B", "C", "D")
             if _clean_text(r.get(f"choice_{c}"))
         ]
-        # Target 6k-20k tokens (~24k-80k chars) to train L24/28/32 sparse-attention indexer without blowing KV
+        # Target ~4k-24k tokens (~12k-96k chars) to train L24/28/32 sparse-attention indexer
         if not ctx or not q or len(opts) != 4 or not ans:
             continue
-        if len(ctx) < 16000 or len(ctx) > 72000:
+        if len(ctx) < 10000 or len(ctx) > 96000:
             continue
         if dec.check(q)[0]:
             continue

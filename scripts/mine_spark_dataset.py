@@ -1631,6 +1631,8 @@ def sample_completions_openai(
         else _build_messages(prompt, effort, lang=lang, hint=hint)
     )
 
+    is_openrouter = "openrouter.ai" in server.lower()
+
     def _call(n_req: int) -> list[str]:
         payload: dict[str, Any] = {
             "model": model,
@@ -1642,16 +1644,45 @@ def sample_completions_openai(
         if tools:
             payload["tools"] = list(tools)
         if effort != "direct":
-            payload["reasoning_effort"] = effort
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=float(request_timeout)) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-        return [_extract_choice_text(c) for c in body.get("choices", [])]
+            if is_openrouter:
+                payload["reasoning"] = {"effort": effort}
+            else:
+                payload["reasoning_effort"] = effort
+        last_exc: Exception | None = None
+        for attempt in range(4):
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=float(request_timeout)) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                return [_extract_choice_text(c) for c in body.get("choices", [])]
+            except urllib.error.HTTPError as exc:
+                last_exc = exc
+                if exc.code in (429, 500, 502, 503, 504) and attempt < 3:
+                    time.sleep(min(2.0 * (2**attempt), 15.0))
+                    continue
+                raise
+            except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+                last_exc = exc
+                if attempt < 3:
+                    time.sleep(min(1.5 * (2**attempt), 10.0))
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
+    if is_openrouter and k > 1:
+        # OpenRouter returns 1 choice per request; fan out k calls concurrently
+        with concurrent.futures.ThreadPoolExecutor(max_workers=int(k)) as pool:
+            futs = [pool.submit(_call, 1) for _ in range(int(k))]
+            samples: list[str] = []
+            for fut in futs:
+                samples.extend(fut.result())
+        return samples[:k]
 
     samples = _call(k)
     while len(samples) < k:
