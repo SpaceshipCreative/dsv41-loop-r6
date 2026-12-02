@@ -67,9 +67,9 @@ run_domain "coding" \
   --output-jsonl "${MINED_DIR}/coding.jsonl" \
   --save-retention-jsonl "${RET_JSONL}" \
   --mode coding --k 4 --min-pass 1 --max-pass 3 \
-  --max-tokens 4096 --effort low --workers 5 \
+  --max-tokens 4096 --effort low --workers "${WORKERS:-6}" \
   --hint-retry-zero-pass --synthetic-multihop-ratio 0.0 \
-  --max-kept "${TARGET_CODING:-280}"
+  --max-kept "${TARGET_CODING:-140}"
 
 # 2. Math (18%: DAPO-Math-17k, OpenR1-Math-220k, Omni-MATH)
 run_domain "math" \
@@ -77,28 +77,28 @@ run_domain "math" \
   --output-jsonl "${MINED_DIR}/math.jsonl" \
   --save-retention-jsonl "${RET_JSONL}" \
   --mode math --k 4 --min-pass 1 --max-pass 3 \
-  --max-tokens 4096 --effort low --workers 5 \
+  --max-tokens 4096 --effort low --workers "${WORKERS:-6}" \
   --hint-retry-zero-pass --synthetic-multihop-ratio 0.0 \
-  --max-kept "${TARGET_MATH:-180}"
+  --max-kept "${TARGET_MATH:-90}"
 
-# 3. Graduate STEM / Law / Med / Logic (14%: SuperGPQA, MMLU-Pro, 3-perm shuffled MC)
+# 3. Graduate STEM / Law / Med / Logic (14%: SuperGPQA, MMLU-Pro, shuffled MC)
 run_domain "stem_mc" \
   --input-jsonl "${POOLS_DIR}/stem_mc.jsonl" \
   --output-jsonl "${MINED_DIR}/stem_mc.jsonl" \
   --save-retention-jsonl "${RET_JSONL}" \
-  --mode mc_shuffled --mc-perms 3 --k 4 --min-pass 1 --max-pass 3 \
-  --max-tokens 3072 --effort low --workers 3 \
+  --mode mc_shuffled --mc-perms "${STEM_MC_PERMS:-2}" --k 4 --min-pass 1 --max-pass 3 \
+  --max-tokens 3072 --effort low --workers 4 \
   --synthetic-multihop-ratio 0.0 \
-  --max-kept "${TARGET_STEM:-140}"
+  --max-kept "${TARGET_STEM:-70}"
 
 # 4a. Hermes Agent Tool Replay (7%)
 run_domain "hermes_tool" \
   --input-jsonl "${POOLS_DIR}/hermes_tool.jsonl" \
   --output-jsonl "${MINED_DIR}/hermes_tool.jsonl" \
   --mode hermes_tool_replay --k 4 \
-  --max-tokens 3072 --effort low --workers 5 \
+  --max-tokens 3072 --effort low --workers "${WORKERS:-6}" \
   --synthetic-multihop-ratio 0.0 \
-  --max-kept "${TARGET_HERMES:-70}"
+  --max-kept "${TARGET_HERMES:-40}"
 
 # 4b. Strict Constraints / IFEval-hard (4%)
 run_domain "constraints" \
@@ -106,9 +106,9 @@ run_domain "constraints" \
   --output-jsonl "${MINED_DIR}/constraints.jsonl" \
   --save-retention-jsonl "${RET_JSONL}" \
   --mode constraints --k 4 --min-pass 1 --max-pass 3 \
-  --max-tokens 3072 --effort low --workers 5 \
+  --max-tokens 3072 --effort low --workers "${WORKERS:-6}" \
   --synthetic-multihop-ratio 0.0 \
-  --max-kept "${TARGET_CONSTRAINTS:-40}"
+  --max-kept "${TARGET_CONSTRAINTS:-25}"
 
 # 5. Long-context (6k-20k tok) multi-hop synthesis (LongBench-v2, low concurrency for 16 GiB KV)
 run_domain "longctx_mc" \
@@ -117,16 +117,16 @@ run_domain "longctx_mc" \
   --mode mc_shuffled --mc-perms 2 --k 4 --min-pass 1 --max-pass 3 \
   --max-tokens 2048 --effort low --workers 2 \
   --synthetic-multihop-ratio 0.0 \
-  --max-kept "${TARGET_LONGCTX:-40}"
+  --max-kept "${TARGET_LONGCTX:-25}"
 
 # 6. Gemini-4-Neon Rubric Open-Ended Reasoning & Code Audit (10%)
 run_domain "nonverifiable" \
   --input-jsonl "${POOLS_DIR}/nonverifiable.jsonl" \
   --output-jsonl "${MINED_DIR}/nonverifiable.jsonl" \
   --mode non_verifiable --k 2 \
-  --max-tokens 3072 --effort low --workers 5 \
+  --max-tokens 3072 --effort low --workers "${WORKERS:-6}" \
   --synthetic-multihop-ratio 0.0 \
-  --max-kept "${TARGET_NONVER:-100}"
+  --max-kept "${TARGET_NONVER:-50}"
 
 # 7. Pure-CPU Synthetic Silent Multi-Hop Priming (12% of total)
 "${PYTHON}" - <<PYEOF
@@ -135,7 +135,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.expanduser("${CAMPAIGN_DIR}/dsv41-loop-r6/scripts"))
 import mine_spark_dataset as M
 
-n_synth = int(os.environ.get("TARGET_SYNTH", "140"))
+n_synth = int(os.environ.get("TARGET_SYNTH", "100"))
 rows = M.generate_synthetic_multihop_rows(n_synth, seed=42)
 out = Path("${MINED_DIR}/synthetic_multihop.jsonl")
 with out.open("w", encoding="utf-8") as fh:
