@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Turnkey RunPod Round 3 (RLTT + SAPO + Dr.GRPO + LUFFY) runner for r6-v2-coda2.
-# Warm-starts from Round 2 Cycle 2 EMA weights via --init-from --init-ema,
-# builds official MXFP4 boundary-20 entries for the Spark G=4 hard rollouts +
-# LUFFY off-policy winners, runs rltt_sapo with precomputed Dr.GRPO advantages
-# and old_logp, and exports + validates the final sushi-dsv41-loop-v2 bundle.
+# Fixes applied:
+#   - Constant Dr.GRPO normalization length (--dr-grpo-norm-len 4096, no length bias)
+#   - Intermediate RL heads disabled (no --deep-sup-weights in RLTT)
+#   - Exact step-0 LoopModel old_logp recompute (--recompute-old-logp, zero vLLM/MLX drift)
+#   - RLOO shrinkage baseline (--rloo-shrinkage-kappa 1.5) + warmup EMA (--ema-warmup)
+#   - Optional retention replay anchors (RET_ROWS_JSONL, --ret-frac 0.15)
 set -euo pipefail
 
 export PYTHONPATH=/workspace/mlx-stq-trainer/src
@@ -12,7 +14,11 @@ PY=/workspace/.venv/bin/python
 PACK_DIR="${PACK_DIR:-/workspace/dsv41_mxfp4}"
 DATA_DIR="${DATA_DIR:-/workspace/rltt_data}"
 B20_DIR="${B20_DIR:-/workspace/b20_rltt_entries}"
-INIT_CKPT="${INIT_CKPT:?INIT_CKPT must point to Round 2 Cycle 2 ckpt/step-XXXXXX or loop_ema dir}"
+RET_ROWS_JSONL="${RET_ROWS_JSONL:-}"
+RET_B20_DIR="${RET_B20_DIR:-/workspace/b20_mxfp4_entries}"
+RET_FRAC="${RET_FRAC:-0.15}"
+INIT_CKPT="${INIT_CKPT:?INIT_CKPT must point to Round 2 Cycle 2 ckpt/step-XXXXXX or loop dir}"
+INIT_USE_EMA="${INIT_USE_EMA:-1}"
 OUT_DIR="${OUT_DIR:-/workspace/runs/r6_v2_coda2_rltt_sapo}"
 STEPS="${STEPS:-85}"
 ROWS_PER_STEP="${ROWS_PER_STEP:-4}"
@@ -20,6 +26,8 @@ PASS_TOKENS="${PASS_TOKENS:-6144}"
 SAPO_TAU_POS="${SAPO_TAU_POS:-1.0}"
 SAPO_TAU_NEG="${SAPO_TAU_NEG:-1.05}"
 LUFFY_BETA="${LUFFY_BETA:-0.1}"
+DR_GRPO_NORM_LEN="${DR_GRPO_NORM_LEN:-4096}"
+RLOO_KAPPA="${RLOO_KAPPA:-1.5}"
 LAM_KL="${LAM_KL:-0.02}"
 LR="${LR:-1e-4}"
 LORA_LR="${LORA_LR:-1.5e-5}"
@@ -76,23 +84,41 @@ export EXL3_EXPERT_CHUNK=32
 export EXL3_HEAD_CHUNK=256
 export EXL3_KEEP_ATTN_SIDE=0
 
+ENTRIES_ARG="${B20_DIR}"
+ROWS_ARGS=(--rows "${ROWS_CLEAN}")
+if [ -n "${RET_ROWS_JSONL}" ] && [ -f "${RET_ROWS_JSONL}" ]; then
+  ROWS_ARGS+=(--rows "${RET_ROWS_JSONL}")
+  if [ -d "${RET_B20_DIR}" ] && [ "${RET_B20_DIR}" != "${B20_DIR}" ]; then
+    ENTRIES_ARG="${B20_DIR},${RET_B20_DIR}"
+  fi
+fi
+
 NPZ_ARGS=()
 for f in "${DATA_DIR}"/rltt_shard_*.npz; do
   [ -f "$f" ] && NPZ_ARGS+=(--opdvr-npz "$f")
 done
 
+INIT_EXTRA=()
+if [ "${INIT_USE_EMA}" = "1" ]; then
+  INIT_EXTRA+=(--init-ema)
+fi
+
 "${PY}" /workspace/mlx-stq-trainer/tools/loop_sft_train.py \
   --pack "${PACK_DIR}" \
-  --entries "${B20_DIR}" \
-  --rows "${ROWS_CLEAN}" \
+  --entries "${ENTRIES_ARG}" \
+  "${ROWS_ARGS[@]}" \
   --out "${OUT_DIR}" \
   --init-from "${INIT_CKPT}" \
-  --init-ema \
+  "${INIT_EXTRA[@]}" \
   "${NPZ_ARGS[@]}" \
   --stage rltt_sapo \
+  --ret-frac "${RET_FRAC}" \
   --sapo-tau-pos "${SAPO_TAU_POS}" \
   --sapo-tau-neg "${SAPO_TAU_NEG}" \
   --luffy-beta "${LUFFY_BETA}" \
+  --dr-grpo-norm-len "${DR_GRPO_NORM_LEN}" \
+  --rloo-shrinkage-kappa "${RLOO_KAPPA}" \
+  --recompute-old-logp \
   --optimizer lora_muon \
   --steps "${STEPS}" \
   --rows-per-step "${ROWS_PER_STEP}" \
@@ -100,7 +126,6 @@ done
   --pass-tokens "${PASS_TOKENS}" \
   --max-train-passes 3 \
   --depth-curriculum "0:2=0.5,3=0.5" \
-  --deep-sup-weights 0.25,0.75 \
   --lam-kl "${LAM_KL}" \
   --lam-stop 0.10 \
   --stop-ce-mask-below 250 \
@@ -108,6 +133,7 @@ done
   --rld-floor 0.05 \
   --rld-ceiling 0.55 \
   --ema-decay 0.985 \
+  --ema-warmup \
   --lr "${LR}" \
   --gate-lr-mult 6.0 \
   --lora-lr "${LORA_LR}" \
@@ -124,4 +150,5 @@ FINAL_CKPT="$(ls -1d "${OUT_DIR}"/ckpt/step-* | sort | tail -n 1)"
 "${PY}" /workspace/mlx-stq-trainer/tools/loop_export_sushi.py "${FINAL_CKPT}" --out "${OUT_DIR}/export_sushi_v2_ema" --ema
 "${PY}" /workspace/mlx-stq-trainer/tools/loop_export_sushi.py "${FINAL_CKPT}" --out "${OUT_DIR}/export_sushi_v2_raw"
 PYTHONPATH=/workspace/dsv41-loop-r6 "${PY}" -m r6_loop.export_v2 --validate "${OUT_DIR}/export_sushi_v2_ema"
-echo "=== STAGE 3 RLTT+SAPO COMPLETE: ${OUT_DIR}/export_sushi_v2_ema ==="
+PYTHONPATH=/workspace/dsv41-loop-r6 "${PY}" -m r6_loop.export_v2 --validate "${OUT_DIR}/export_sushi_v2_raw"
+echo "=== STAGE 3 RLTT+SAPO COMPLETE: ${OUT_DIR} ==="

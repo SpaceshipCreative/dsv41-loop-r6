@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize loop_eval.py outputs by segment (long-CoT, direct/short, Hermes toolcall) and recommend optimal omega."""
+"""Summarize loop_eval.py outputs by segment with paired bootstrap 95% CIs, EMA vs raw check, and omega recommendation."""
 
 from __future__ import annotations
 
@@ -13,6 +13,45 @@ import numpy as np
 
 def _load_arm_rows(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def paired_bootstrap_ci(
+    deltas: Sequence[float], *, n_boot: int = 10000, seed: int = 42, alpha: float = 0.05
+) -> dict[str, float | int | None]:
+    """Paired bootstrap mean and (1-alpha) confidence interval on per-row deltas (positive = improvement)."""
+    arr = np.asarray(deltas, dtype=np.float64)
+    n = len(arr)
+    if n == 0:
+        return {"n": 0, "mean": None, "ci_lo": None, "ci_hi": None, "p_pos": None, "win_frac": None}
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n, size=(int(n_boot), n))
+    means = np.mean(arr[idx], axis=1)
+    lo = float(np.quantile(means, alpha / 2.0))
+    hi = float(np.quantile(means, 1.0 - alpha / 2.0))
+    return {
+        "n": int(n),
+        "mean": round(float(np.mean(arr)), 5),
+        "ci_lo": round(lo, 5),
+        "ci_hi": round(hi, 5),
+        "p_pos": round(float(np.mean(means > 0.0)), 4),
+        "win_frac": round(float(np.mean(arr > 0.0)), 4),
+    }
+
+
+def _paired_deltas(
+    arm_a: dict[str, dict[str, Any]] | None,
+    arm_b: dict[str, dict[str, Any]] | None,
+) -> list[tuple[str, float]]:
+    """Return [(id, nll_a - nll_b)] for shared rows (positive means arm_b has lower NLL than arm_a)."""
+    if not arm_a or not arm_b:
+        return []
+    out: list[tuple[str, float]] = []
+    for iid, ra in arm_a.items():
+        rb = arm_b.get(iid)
+        if rb is None or ra.get("nll") is None or rb.get("nll") is None:
+            continue
+        out.append((iid, float(ra["nll"]) - float(rb["nll"])))
+    return out
 
 
 def summarize_eval_dir(eval_dir: Path, meta_json: Path | None = None) -> dict[str, Any]:
@@ -39,6 +78,9 @@ def summarize_eval_dir(eval_dir: Path, meta_json: Path | None = None) -> dict[st
             "hermes_tool": [],
             "coding": [],
             "math": [],
+            "mc_shuffled": [],
+            "constraints": [],
+            "non_verifiable": [],
         }
         tok_num = 0.0
         tok_den = 0.0
@@ -58,16 +100,15 @@ def summarize_eval_dir(eval_dir: Path, meta_json: Path | None = None) -> dict[st
                 buckets["long_cot_250"].append(val)
             else:
                 buckets["direct_short"].append(val)
-            if "hermes" in src:
-                buckets["hermes_tool"].append(val)
-            elif "coding" in src:
-                buckets["coding"].append(val)
-            elif "math" in src:
-                buckets["math"].append(val)
+            for dom_key in ("hermes_tool", "coding", "math", "mc_shuffled", "constraints", "non_verifiable"):
+                if dom_key.split("_")[0] in src:
+                    buckets[dom_key].append(val)
+                    break
         out: dict[str, float | None] = {
             k: (round(float(np.mean(v)), 5) if v else None) for k, v in buckets.items()
         }
         out["all_tok_nll"] = round(tok_num / tok_den, 5) if tok_den > 0 else None
+        out["n_rows"] = len(buckets["all_row_nll"])
         return out
 
     table = {name: _segment_means(per_arm[name]) for name in arm_names if name in per_arm}
@@ -87,6 +128,39 @@ def summarize_eval_dir(eval_dir: Path, meta_json: Path | None = None) -> dict[st
             best_omega = float(best_t2_arm.split("T2_w", 1)[1])
         except ValueError:
             best_omega = 0.0
+
+    # Paired bootstrap 95% CIs on key contrasts
+    paired_cis: dict[str, Any] = {}
+    for label, a_name, b_name in (
+        ("loop_gain_t2_w0", "T2_gates0", "T2_w0.00"),
+        ("state_gain_t2_w0", "T2_anc", "T2_w0.00"),
+        ("t3_over_t2", "T2_w0.00", "T3_w0.00"),
+        ("t4_over_t3", "T3_w0.00", "T4_w0.00"),
+        ("best_omega_over_t2_w0", "T2_w0.00", best_t2_arm or ""),
+        ("raw_over_ema_t2", "T2_w0.00", "raw_T2_w0.00"),
+        ("raw_over_ema_t3", "T3_w0.00", "raw_T3_w0.00"),
+        ("raw_state_gain_t2", "raw_T2_anc", "raw_T2_w0.00"),
+        ("raw_t3_over_t2", "raw_T2_w0.00", "raw_T3_w0.00"),
+    ):
+        pairs = _paired_deltas(per_arm.get(a_name), per_arm.get(b_name))
+        if pairs:
+            paired_cis[label] = paired_bootstrap_ci([d for _, d in pairs])
+
+    # Identify top-5 worst outlier rows for state_gain (helps diagnose any bad row group)
+    state_outliers: list[dict[str, Any]] = []
+    sg_pairs = _paired_deltas(per_arm.get("T2_anc"), per_arm.get("T2_w0.00"))
+    if sg_pairs:
+        sg_pairs.sort(key=lambda x: x[1])
+        for iid, d in sg_pairs[:5]:
+            m = meta.get(iid, {})
+            state_outliers.append(
+                {
+                    "id": iid,
+                    "state_gain": round(d, 5),
+                    "source": m.get("source", "unknown"),
+                    "think_tokens": int(m.get("think_tokens") or 0),
+                }
+            )
 
     # Calibrate T=3 vs T=2 win rates across long_cot_250 vs direct_short for HaltProbe
     t3_vs_t2: dict[str, Any] = {}
@@ -111,6 +185,7 @@ def summarize_eval_dir(eval_dir: Path, meta_json: Path | None = None) -> dict[st
                 "t3_wins": wins,
                 "total": total,
                 "mean_gain": round(float(np.mean(deltas)), 5) if deltas else None,
+                "bootstrap": paired_bootstrap_ci(deltas) if deltas else None,
             }
 
     g0_nll = table.get("T2_gates0", {}).get("all_row_nll")
@@ -118,19 +193,30 @@ def summarize_eval_dir(eval_dir: Path, meta_json: Path | None = None) -> dict[st
     t2_nll = table.get("T2_w0.00", {}).get("all_row_nll")
     best_nll = table.get(best_t2_arm or "", {}).get("all_row_nll")
 
+    # Recommend EMA vs raw when both are present
+    recommended_weights = "ema"
+    if "raw_T3_w0.00" in table and "T3_w0.00" in table:
+        raw_t3 = table["raw_T3_w0.00"].get("all_row_nll")
+        ema_t3 = table["T3_w0.00"].get("all_row_nll")
+        if raw_t3 is not None and ema_t3 is not None and raw_t3 < ema_t3:
+            recommended_weights = "raw"
+
     return {
+        "recommended_weights": recommended_weights,
         "best_t2_arm": best_t2_arm,
         "recommended_omega": best_omega,
         "loop_gain_t2_w0": round(g0_nll - t2_nll, 5) if (g0_nll is not None and t2_nll is not None) else None,
         "loop_gain_best_t2": round(g0_nll - best_nll, 5) if (g0_nll is not None and best_nll is not None) else None,
         "state_gain_t2_w0": round(anc_nll - t2_nll, 5) if (anc_nll is not None and t2_nll is not None) else None,
+        "paired_bootstrap_95ci": paired_cis,
+        "worst_state_gain_rows": state_outliers,
         "t3_vs_t2_by_segment": t3_vs_t2,
         "arms": table,
     }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Segmented summary of loop_eval.py results.")
+    ap = argparse.ArgumentParser(description="Segmented summary + paired bootstrap 95% CIs of loop_eval.py results.")
     ap.add_argument("--eval-dir", type=Path, required=True)
     ap.add_argument("--meta-json", type=Path, default=None)
     ap.add_argument("--out-json", type=Path, default=None)

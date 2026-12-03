@@ -792,23 +792,32 @@ def test_gemini_judge_miner_and_opdvr_scorer_mocked_offline(
             resp = {"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]}
             return _FakeResp(json.dumps(resp).encode("utf-8"))
 
-        # OPDVR teacher /completions endpoint with top-K logprobs
+        # OPDVR teacher /completions endpoint with real vLLM echo + token_id:N top-K schema
         if url.endswith("/completions") and not url.endswith("/chat/completions"):
+            assert body.get("return_tokens_as_token_ids") is True
+            ids_in = body["prompt"]
+            assert isinstance(ids_in, list) and all(isinstance(x, int) for x in ids_in)
             k = int(body["logprobs"])
-            top_list = [{str(i): -0.1 * (i + 1) for i in range(k)} for _ in range(5)]
+            top_list = [None]
+            for pos in range(1, len(ids_in)):
+                realized = ids_in[pos]
+                entry = {f"token_id:{realized}": -0.05}
+                for j in range(1, k):
+                    entry[f"token_id:{500 + j}"] = -0.1 * (j + 1)
+                top_list.append(entry)
             resp = {
                 "choices": [
                     {
+                        "prompt_token_ids": ids_in,
                         "logprobs": {
-                            "token_ids": [10, 11, 12, 13, 14],
                             "top_logprobs": top_list,
-                        }
+                        },
                     }
                 ]
             }
             return _FakeResp(json.dumps(resp).encode("utf-8"))
 
-        # Spark OpenAI /chat/completions endpoint
+        # Spark OpenAI /chat/completions endpoint (matches live Spark4 return_token_ids schema)
         user_text = body["messages"][-1]["content"]
         if "solve_bound" in user_text:
             chosen = [bad_bound, lucky_bound, bad_bound, good_bound]
@@ -820,11 +829,19 @@ def test_gemini_judge_miner_and_opdvr_scorer_mocked_offline(
             )
         else:
             chosen = ["Response A with clean derivation", "Response B incomplete"]
+        prompt_tids = [0, 128799, 128803, 42, 128804, 128821]
+        comp_tids = [2581, 1309, 3287, 1438, 1167, 16, 223, 22, 128822, 22, 1]
         resp = {
+            "prompt_token_ids": prompt_tids,
             "choices": [
-                {"index": i, "message": {"role": "assistant", "content": c}}
+                {
+                    "index": i,
+                    "message": {"role": "assistant", "content": c},
+                    "finish_reason": "stop",
+                    "token_ids": comp_tids,
+                }
                 for i, c in enumerate(chosen[: int(body.get("n", 1))])
-            ]
+            ],
         }
         return _FakeResp(json.dumps(resp).encode("utf-8"))
 
@@ -902,8 +919,8 @@ def test_gemini_judge_miner_and_opdvr_scorer_mocked_offline(
     assert op_stats["scored"] == 1
     npz = np.load(op_dir / "opdvr_shard_0000.npz")
     assert npz["s0_token_ids"].dtype == np.int32
-    assert npz["s0_topk_ids"].shape == (5, 16) and npz["s0_topk_ids"].dtype == np.int32
-    assert npz["s0_topk_logprobs"].shape == (5, 16) and npz["s0_topk_logprobs"].dtype == np.float16
+    assert npz["s0_topk_ids"].shape == (11, 16) and npz["s0_topk_ids"].dtype == np.int32
+    assert npz["s0_topk_logprobs"].shape == (11, 16) and npz["s0_topk_logprobs"].dtype == np.float16
 
 
 # ---------------------------------------------------------------------------
@@ -1146,3 +1163,217 @@ def test_multidomain_math_mc_shuffled_constraints_and_hermes_tool_replay(
     assert h_out.record["redi_error_span"] is not None
     assert h_out.record["passed"] == 2 and h_out.record["k"] == 3
 
+
+# ---------------------------------------------------------------------------
+# 11. Audit Fixes (A-L, RL truncation, live Spark4 schema, bootstrap CIs)
+# ---------------------------------------------------------------------------
+
+
+def test_audit_fixes_exact_tokens_teacher_span_rloo_verify_and_bootstrap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    scorer = _load_script_module("score_opdvr_spark.py", "score_opdvr_spark")
+    miner = _load_script_module("mine_spark_dataset.py", "mine_spark_dataset")
+    summarizer = _load_script_module("summarize_loop_eval.py", "summarize_loop_eval")
+
+    # 1. Exact live-captured Spark4 /v1/chat/completions response schema
+    live_spark_resp = {
+        "id": "chatcmpl-live",
+        "prompt_token_ids": [0, 128799, 128803, 3085, 128804, 128821],
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "4", "reasoning": "We need 4."},
+                "finish_reason": "stop",
+                "token_ids": [2581, 1309, 223, 22, 16, 128822, 22, 1],
+                "logprobs": {
+                    "content": [
+                        {"token": "token_id:2581", "logprob": -0.001},
+                        {"token": "token_id:1309", "logprob": -0.002},
+                        {"token": "token_id:223", "logprob": -0.294},
+                        {"token": "token_id:22", "logprob": -1.075},
+                        {"token": "token_id:16", "logprob": -0.0001},
+                        {"token": "token_id:128822", "logprob": -0.510},
+                        {"token": "token_id:22", "logprob": -0.0001},
+                        {"token": "token_id:1", "logprob": -0.0001},
+                    ]
+                },
+            }
+        ],
+    }
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+    shift_teacher = {"shifted": False}
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 30.0):
+        url = req.full_url
+        body = json.loads(req.data.decode("utf-8"))
+        if url.endswith("/chat/completions"):
+            assert body["temperature"] == 1.0
+            assert body["return_token_ids"] is True
+            assert body["return_tokens_as_token_ids"] is True
+            return _FakeResp(json.dumps(live_spark_resp).encode("utf-8"))
+        if url.endswith("/completions"):
+            ids_in = body["prompt"]
+            k = int(body["logprobs"])
+            top_list = [None]
+            for pos in range(1, len(ids_in)):
+                # If shifted=True, put wrong token IDs to prove alignment guard catches it
+                tid = 99999 if shift_teacher["shifted"] else ids_in[pos]
+                entry = {f"token_id:{tid}": -0.05}
+                for j in range(1, k):
+                    entry[f"token_id:{600 + j}"] = -0.2 * j
+                top_list.append(entry)
+            return _FakeResp(
+                json.dumps({"choices": [{"prompt_token_ids": ids_in, "logprobs": {"top_logprobs": top_list}}]}).encode()
+            )
+        raise AssertionError(f"unexpected URL {url}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    # Rollout preserves exact prompt_token_ids, completion_token_ids (with </think> & EOS), and old_logp
+    samp = scorer.sample_rollout_exact(server="http://127.0.0.1:8888/v1", model="deepseek-v4.1-flash", prompt="2+2?")
+    assert samp["prompt_token_ids"] == [0, 128799, 128803, 3085, 128804, 128821]
+    assert samp["completion_token_ids"] == [2581, 1309, 223, 22, 16, 128822, 22, 1]
+    assert len(samp["old_logp"]) == 8 and samp["think_end_rel"] == 5 and samp["finish_reason"] == "stop"
+
+    # Non-token_id string raises ValueError (no silent salted hash)
+    with pytest.raises(ValueError):
+        scorer.parse_token_id_str("hello_world")
+
+    # D: top_k=64 rejected (> Spark limit 32)
+    rollout_file = tmp_path / "rollouts.jsonl"
+    rollout_file.write_text(
+        json.dumps(
+            {
+                "question_id": "q1",
+                "rollout_idx": 0,
+                "prompt": "2+2?",
+                "completion": "4",
+                "prompt_token_ids": samp["prompt_token_ids"],
+                "completion_token_ids": samp["completion_token_ids"] + [99, 100],
+                "finish_reason": "stop",
+                "verified_pass": True,
+                "verify_status": "pass",
+            }
+        )
+        + "\n"
+    )
+    with pytest.raises(ValueError, match="32"):
+        scorer.run_teacher_stage(
+            rollouts_jsonl=rollout_file,
+            output_dir=tmp_path / "t_badk",
+            teacher_server="http://127.0.0.1:8888/v1",
+            teacher_model="m",
+            top_k=64,
+        )
+
+    # C: aligned teacher succeeds with hit_rate == 1.0; shifted teacher errors out
+    ok_stats = scorer.run_teacher_stage(
+        rollouts_jsonl=rollout_file,
+        output_dir=tmp_path / "t_ok",
+        teacher_server="http://127.0.0.1:8888/v1",
+        teacher_model="m",
+        top_k=32,
+        workers=1,
+    )
+    assert ok_stats["scored"] == 1 and ok_stats["mean_realized_hit_rate"] == 1.0
+    shift_teacher["shifted"] = True
+    bad_stats = scorer.run_teacher_stage(
+        rollouts_jsonl=rollout_file,
+        output_dir=tmp_path / "t_shift",
+        teacher_server="http://127.0.0.1:8888/v1",
+        teacher_model="m",
+        top_k=32,
+        workers=1,
+    )
+    assert bad_stats["scored"] == 0 and bad_stats["errors"] == 1
+
+    # J: _verify_rollout handles SQL and rejects unverifiable rows (never reward 1.0!)
+    ok_unv, st_unv = scorer._verify_rollout({"prompt": "open ended question"}, "anything")
+    assert ok_unv is False and st_unv == "unverifiable"
+    ok_sql, st_sql = scorer._verify_rollout(
+        {"language": "sql", "tests": {"schema": "CREATE TABLE t(x INT);", "seed": "INSERT INTO t VALUES (7);", "expected_rows": [[7]]}},
+        "```sql\nSELECT x FROM t;\n```",
+    )
+    assert ok_sql is True and st_sql == "ok"
+
+    # G + truncation: RLOO shrinkage keeps r_t1 active (4/4 pass vs r_t1=0 -> +0.333), drops length-truncated & unverifiable
+    rl_in = tmp_path / "rl_rollouts.jsonl"
+    p_ids = [0, 128799, 128804, 128821]
+    c_ids = [10, 11, 12, 13, 14, 15, 16, 17, 128822, 18, 1]
+    rl_rows = [
+        {"question_id": "hard1", "rollout_idx": i, "prompt": "p", "completion": "ok", "prompt_token_ids": p_ids,
+         "completion_token_ids": c_ids, "old_logp": [-0.5] * len(c_ids), "finish_reason": "stop",
+         "verified_pass": True, "verify_status": "pass", "p_pass_t1": 0.0}
+        for i in range(4)
+    ] + [
+        # Truncated rollout should be dropped
+        {"question_id": "trunc1", "rollout_idx": 0, "prompt": "p", "completion": "cut", "prompt_token_ids": p_ids,
+         "completion_token_ids": c_ids, "old_logp": [-0.5] * len(c_ids), "finish_reason": "length",
+         "verified_pass": False, "verify_status": "wrong", "p_pass_t1": 0.5},
+        # Unverifiable rollout should be dropped
+        {"question_id": "unv1", "rollout_idx": 0, "prompt": "p", "completion": "x", "prompt_token_ids": p_ids,
+         "completion_token_ids": c_ids, "finish_reason": "stop", "verified_pass": False, "verify_status": "unverifiable"},
+    ]
+    rl_in.write_text("\n".join(json.dumps(r) for r in rl_rows) + "\n")
+    rl_stats = scorer.build_rltt_dataset(
+        rollouts_jsonl=rl_in,
+        t1_baseline_jsonl=None,
+        output_dir=tmp_path / "rl_out",
+        tokenizer_server="http://127.0.0.1:8888/v1",
+        tokenizer_model="m",
+        length_bonus=0.0,
+        rloo_shrinkage_kappa=1.5,
+    )
+    assert rl_stats["packed"] == 4
+    assert rl_stats["dropped_truncated"] == 1
+    assert rl_stats["dropped_unverifiable"] == 1
+    packed_rl = miner.load_jsonl(tmp_path / "rl_out" / "rows_rltt.jsonl")
+    assert all(abs(r["advantage"] - (1.0 / 3.0)) < 1e-5 for r in packed_rl)
+    assert all(r["think_end"] == 4 + 8 for r in packed_rl)
+
+    # L: miner fails fast on TimeoutError (1 call, not 4!) and records 0/k in save_zero_pass_jsonl
+    call_cnt = {"n": 0}
+
+    def _timeout_urlopen(req: urllib.request.Request, timeout: float = 30.0):
+        call_cnt["n"] += 1
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _timeout_urlopen)
+    with pytest.raises(TimeoutError):
+        miner.sample_completions_openai(
+            server="http://127.0.0.1:8888/v1", model="m", prompt="hi", k=1, request_timeout=1.0
+        )
+    assert call_cnt["n"] == 1
+
+    # K + M: summarize_loop_eval computes paired bootstrap 95% CIs and compares EMA vs raw
+    ev_dir = tmp_path / "ev"
+    ev_dir.mkdir()
+    arms = {
+        "T2_gates0": [0.40, 0.42, 0.38, 0.41],
+        "T2_anc": [0.39, 0.40, 0.37, 0.39],
+        "T2_w0.00": [0.36, 0.37, 0.35, 0.36],
+        "T3_w0.00": [0.355, 0.365, 0.345, 0.355],
+        "raw_T2_w0.00": [0.35, 0.36, 0.34, 0.35],
+        "raw_T3_w0.00": [0.34, 0.35, 0.33, 0.34],
+    }
+    (ev_dir / "summary.json").write_text(json.dumps({"arms": {k: {} for k in arms}}))
+    meta = {f"i{j}": {"source": "coding", "think_tokens": 300, "n_tokens": 100} for j in range(4)}
+    meta_p = ev_dir / "meta.json"
+    meta_p.write_text(json.dumps(meta))
+    for name, vals in arms.items():
+        (ev_dir / f"{name}.jsonl").write_text(
+            "\n".join(json.dumps({"id": f"i{j}", "nll": v, "n": 100}) for j, v in enumerate(vals)) + "\n"
+        )
+    s_out = summarizer.summarize_eval_dir(ev_dir, meta_p)
+    assert s_out["recommended_weights"] == "raw"
+    assert s_out["paired_bootstrap_95ci"]["t3_over_t2"]["ci_lo"] > 0.0
+    assert s_out["paired_bootstrap_95ci"]["raw_over_ema_t3"]["ci_lo"] > 0.0
+    assert len(s_out["worst_state_gain_rows"]) == 4

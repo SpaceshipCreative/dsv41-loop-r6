@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
 """Spark Stage-1.5 OPDVR & Stage-2 RLTT+SAPO rollout/teacher-scoring pipeline.
 
-Supports four modes:
-  - ``both`` (legacy default): single-pass rollout + teacher top-K scoring.
-  - ``rollout``: concurrent ``T=2`` student rollouts on Spark with ``--resume``,
-    multi-domain coding/math verification, and optional ``old_logp`` capture.
-  - ``teacher``: takes verified ``T=2`` rollouts JSONL, queries Spark ``T=3``
-    endpoint concurrently with ``echo=True, max_tokens=0, logprobs=top_k``,
-    aligns completion-span top-K teacher logprobs, and writes ready-to-train
-    ``rows_opdvr.jsonl`` + ``rows_opdvr.npz`` + ``keys.txt`` + ``opdvr_shard_0000.npz``
-    for ``produce_mxfp4_boundary20.py`` and ``loop_sft_train.py --stage opdvr``.
-  - ``rltt``: generates ``G`` ``T=2`` rollouts per hard prompt (capturing per-token
-    ``old_logp``), joins precomputed ``reward_t1_mean`` baselines, computes exact
-    group-centered Dr.GRPO counterfactual advantages ``(R_loop - R_t1) - mean_group``,
-    optionally mixes in LUFFY off-policy verified winners (``off_policy=True``),
-    and writes ``rows_rltt.jsonl`` + ``rows_rltt.npz`` + ``keys.txt`` + ``rltt_shard_0000.npz``
-    for ``loop_sft_train.py --stage rltt_sapo``.
+Token-exact pipeline built around vLLM's ``return_token_ids=True`` and
+``return_tokens_as_token_ids=True`` (never re-tokenizing reconstructed text):
+  - ``rollout``: concurrent on-policy ``T=2`` rollouts on Spark at ``T=1.0``
+    (``omega=0``, no truncation), recording exact ``prompt_token_ids``,
+    ``completion_token_ids`` (including ``</think>`` and EOS), ``old_logp``,
+    ``finish_reason``, and multi-domain verification.
+  - ``teacher``: queries Spark ``T=3`` endpoint with exact integer ``token_ids``
+    (``echo=True, max_tokens=0, logprobs=top_k`` with ``top_k <= 32``), parses
+    ``token_id:N`` keys, slices the exact completion span ``topk[ls : s+1]``,
+    and asserts realized-token top-K hit-rate alignment before writing shards.
+    Pass ``--skip-teacher`` to pack exact token-ID rows for on-the-fly MLX
+    ``T=3`` teacher scoring in ``loop_sft_train.py``.
+  - ``rltt``: builds verified RLTT+SAPO+Dr.GRPO+LUFFY datasets from exact
+    rollout token IDs, drops truncated/unverifiable rows, computes unbiased
+    RLOO shrinkage counterfactual advantages against ``p_pass_t1`` with
+    pass-gated length bonus, and packs ``rows_rltt.jsonl`` + ``.npz`` shards.
 """
 
 from __future__ import annotations
@@ -40,17 +41,25 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 from mine_spark_dataset import (  # noqa: E402
     _extract_prompt_text,
-    extract_python_code,
+    extract_code_for_lang,
     load_jsonl,
-    run_python_tests,
-    sample_completions_openai,
+    run_code_tests,
+    verify_constraints,
     verify_math_answer,
 )
+
+THINK_END_ID = 128822
+SPARK_TOPK_MAX = 32
 
 
 def _tokens_hex(ids: Sequence[int]) -> str:
     arr = np.asarray(ids, dtype=np.int32)
     return hashlib.sha256(arr.tobytes()).hexdigest()[:16]
+
+
+def _server_root(server: str) -> str:
+    s = server.rstrip("/")
+    return s[:-3] if s.endswith("/v1") else s
 
 
 def _post_json(url: str, payload: dict[str, Any], api_key: str, timeout: float = 300.0) -> dict[str, Any]:
@@ -67,155 +76,255 @@ def _post_json(url: str, payload: dict[str, Any], api_key: str, timeout: float =
         return json.loads(resp.read().decode("utf-8"))
 
 
+def parse_token_id_str(raw: str | int) -> int:
+    """Parse vLLM ``return_tokens_as_token_ids=True`` keys (``'token_id:2581'`` or integer).
+    Raises ``ValueError`` on raw decoded strings (never hashes strings)."""
+    if isinstance(raw, (int, np.integer)):
+        return int(raw)
+    s = str(raw).strip()
+    if s.startswith("token_id:"):
+        return int(s.split(":", 1)[1])
+    return int(s)
+
+
 def _verify_rollout(rec: dict[str, Any], completion: str, timeout: float = 5.0) -> tuple[bool, str]:
+    """Multi-language / multi-domain verifier. Unverifiable rows return (False, 'unverifiable')."""
     tests = rec.get("tests")
     if tests is None and "public_test_cases" in rec:
         raw_tc = rec["public_test_cases"]
         tests = json.loads(raw_tc) if isinstance(raw_tc, str) else raw_tc
     if tests is not None:
-        code = extract_python_code(completion)
-        return run_python_tests(code, tests, timeout=timeout)
-    gold = rec.get("answer") or rec.get("gold") or rec.get("expected_answer")
+        lang = str(rec.get("language") or rec.get("lang") or "python").lower().strip()
+        code = extract_code_for_lang(completion, lang)
+        return run_code_tests(code, tests, lang=lang, timeout=timeout)
+    gold = rec.get("answer")
+    if gold is None:
+        gold = rec.get("gold")
+    if gold is None:
+        gold = rec.get("expected_answer")
     if gold is not None:
         ok = verify_math_answer(completion, str(gold))
         return bool(ok), ("pass" if ok else "wrong_answer")
-    return True, "unverified"
+    constraints = rec.get("constraints")
+    if constraints is not None:
+        return verify_constraints(completion, constraints)
+    return False, "unverifiable"
+
+
+def tokenize_messages(
+    *,
+    server: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    effort: str = "high",
+    api_key: str = "EMPTY",
+    request_timeout: float = 120.0,
+) -> list[int]:
+    """Tokenize chat messages via vLLM ``POST /tokenize`` using the server's exact chat template."""
+    url = f"{_server_root(server)}/tokenize"
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "add_generation_prompt": True,
+    }
+    if effort and effort != "direct":
+        payload["chat_template_kwargs"] = {"thinking": True, "reasoning_effort": effort}
+    body = _post_json(url, payload, api_key=api_key, timeout=request_timeout)
+    tokens = body.get("tokens")
+    if not isinstance(tokens, list) or not tokens:
+        raise ValueError(f"/tokenize returned invalid tokens: {body!r}")
+    return [int(t) for t in tokens]
+
+
+def tokenize_text_no_special(
+    *,
+    server: str,
+    model: str,
+    text: str,
+    api_key: str = "EMPTY",
+    request_timeout: float = 120.0,
+) -> list[int]:
+    """Tokenize raw completion text without adding BOS via vLLM ``POST /tokenize``."""
+    url = f"{_server_root(server)}/tokenize"
+    body = _post_json(
+        url,
+        {"model": model, "prompt": text, "add_special_tokens": False},
+        api_key=api_key,
+        timeout=request_timeout,
+    )
+    tokens = body.get("tokens")
+    if not isinstance(tokens, list) or not tokens:
+        raise ValueError(f"/tokenize(prompt) returned invalid tokens: {body!r}")
+    return [int(t) for t in tokens]
 
 
 def query_teacher_topk_logprobs(
     *,
     server: str,
     model: str,
-    prompt: str,
-    completion: str,
-    top_k: int = 64,
+    token_ids: Sequence[int],
+    top_k: int = 32,
     api_key: str = "EMPTY",
     request_timeout: float = 300.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Query teacher endpoint (``T=3`` or ``T=2+LoopCD-Logits``) for sparse top-K logprobs.
+    """Query teacher endpoint (``T=3``) for sparse top-K logprobs on exact integer ``token_ids``.
 
-    Uses OpenAI-compatible ``/completions`` with ``echo=True``, ``max_tokens=0``,
-    and ``logprobs=top_k`` (supported by vLLM / spark-ds41f). Returns:
-      - ``token_ids``: ``[L]`` ``int32``
-      - ``topk_ids``: ``[L, K]`` ``int32``
+    Sends ``prompt`` as a list of ints (zero re-tokenization / template drift) with
+    ``echo=True, max_tokens=0, logprobs=top_k, return_token_ids=True, return_tokens_as_token_ids=True``.
+    Returns:
+      - ``echo_token_ids``: ``[L]`` ``int32``
+      - ``topk_ids``: ``[L, K]`` ``int32`` (index ``i`` is the top-K distribution predicting ``echo_token_ids[i]``;
+        index ``0`` is empty because vLLM echo entry 0 is ``None``)
       - ``topk_logprobs``: ``[L, K]`` ``float16``
     """
+    ids_in = [int(t) for t in token_ids]
+    if len(ids_in) < 2:
+        raise ValueError("token_ids must have length >= 2")
     url = f"{server.rstrip('/')}/completions"
     payload = {
         "model": model,
-        "prompt": f"{prompt}\n{completion}",
+        "prompt": ids_in,
         "max_tokens": 0,
         "echo": True,
         "logprobs": int(top_k),
         "return_token_ids": True,
+        "return_tokens_as_token_ids": True,
     }
     body = _post_json(url, payload, api_key=api_key, timeout=request_timeout)
 
     choices = body.get("choices") or []
     if not choices:
         raise ValueError("teacher endpoint returned empty choices")
-    lp = choices[0].get("logprobs") or {}
-    raw_token_ids = lp.get("token_ids") or []
+    choice = choices[0]
+    lp = choice.get("logprobs") or {}
     raw_top_list = lp.get("top_logprobs") or []
     seq_len = len(raw_top_list)
     if seq_len == 0:
         raise ValueError("teacher response missing logprobs.top_logprobs")
 
-    tok_ids = np.zeros((seq_len,), dtype=np.int32)
+    # Resolve ground-truth token IDs from choice/body prompt_token_ids (vLLM schema) or lp.token_ids
+    raw_token_ids = (
+        choice.get("prompt_token_ids")
+        or body.get("prompt_token_ids")
+        or lp.get("token_ids")
+        or (lp.get("tokens") if lp.get("tokens") else None)
+        or ids_in
+    )
+    if len(raw_token_ids) != seq_len:
+        raise ValueError(
+            f"teacher echo token_ids length ({len(raw_token_ids)}) != top_logprobs length ({seq_len})"
+        )
+    tok_ids = np.asarray([parse_token_id_str(t) for t in raw_token_ids], dtype=np.int32)
+    if len(ids_in) == seq_len and not np.array_equal(tok_ids, np.asarray(ids_in, dtype=np.int32)):
+        raise ValueError("teacher echo token_ids do not match submitted integer token_ids")
+
     topk_ids = np.zeros((seq_len, int(top_k)), dtype=np.int32)
     topk_lps = np.full((seq_len, int(top_k)), -100.0, dtype=np.float16)
 
     for pos, entry in enumerate(raw_top_list):
-        if pos < len(raw_token_ids) and raw_token_ids[pos] is not None:
-            tok_ids[pos] = int(raw_token_ids[pos])
         if not entry:
             continue
         if isinstance(entry, dict):
             items = sorted(entry.items(), key=lambda kv: float(kv[1]), reverse=True)[: int(top_k)]
             for j, (k_str, val) in enumerate(items):
-                try:
-                    topk_ids[pos, j] = int(k_str)
-                except ValueError:
-                    topk_ids[pos, j] = abs(hash(k_str)) % (2**31 - 1)
+                topk_ids[pos, j] = parse_token_id_str(k_str)
                 topk_lps[pos, j] = np.float16(float(val))
         elif isinstance(entry, list):
             items = sorted(entry, key=lambda d: float(d["logprob"]), reverse=True)[: int(top_k)]
             for j, item in enumerate(items):
-                topk_ids[pos, j] = int(item["token_id"])
+                tid = item.get("token_id") if item.get("token_id") is not None else item["token"]
+                topk_ids[pos, j] = parse_token_id_str(tid)
                 topk_lps[pos, j] = np.float16(float(item["logprob"]))
 
     return tok_ids, topk_ids, topk_lps
 
 
-def query_prompt_len_tokens(
+def sample_rollout_exact(
     *,
     server: str,
     model: str,
     prompt: str,
-    api_key: str = "EMPTY",
-    request_timeout: float = 120.0,
-) -> int:
-    """Measure exact token count of the prompt prefix via vLLM ``echo=True, max_tokens=0``."""
-    url = f"{server.rstrip('/')}/completions"
-    body = _post_json(
-        url,
-        {
-            "model": model,
-            "prompt": f"{prompt}\n",
-            "max_tokens": 0,
-            "echo": True,
-            "logprobs": 1,
-            "return_token_ids": True,
-        },
-        api_key=api_key,
-        timeout=request_timeout,
-    )
-    choices = body.get("choices") or []
-    lp = (choices[0].get("logprobs") or {}) if choices else {}
-    tids = lp.get("token_ids") or lp.get("tokens") or []
-    return max(1, len(tids))
-
-
-def sample_rollout_with_logprobs(
-    *,
-    server: str,
-    model: str,
-    prompt: str,
-    temperature: float = 0.6,
+    temperature: float = 1.0,
     max_tokens: int = 8192,
     effort: str = "high",
+    capture_logprobs: bool = True,
     api_key: str = "EMPTY",
-    request_timeout: float = 600.0,
-) -> tuple[str, list[int], list[float]]:
-    """Sample one rollout via ``/chat/completions`` requesting per-token logprobs when supported."""
+    request_timeout: float = 900.0,
+) -> dict[str, Any]:
+    """Sample one on-policy rollout via ``/chat/completions`` preserving exact token IDs & ``old_logp``.
+
+    Captures:
+      - ``prompt_token_ids`` (top-level vLLM field including exact chat template + ``<think>``)
+      - ``completion_token_ids`` (``choice["token_ids"]``, including ``</think>`` and EOS)
+      - ``old_logp`` (exact per-token logprobs, verified 1:1 against ``completion_token_ids``)
+      - ``finish_reason`` (``'stop'`` vs ``'length'``)
+      - ``text`` (human-readable text strictly for code/math verification — NEVER re-tokenized!)
+    """
     url = f"{server.rstrip('/')}/chat/completions"
     payload: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": float(temperature),
         "max_tokens": int(max_tokens),
-        "logprobs": True,
-        "top_logprobs": 1,
         "return_token_ids": True,
+        "return_tokens_as_token_ids": True,
     }
+    if capture_logprobs:
+        payload["logprobs"] = True
+        payload["top_logprobs"] = 1
     if effort and effort != "direct":
         payload["chat_template_kwargs"] = {"thinking": True, "reasoning_effort": effort}
+
     body = _post_json(url, payload, api_key=api_key, timeout=request_timeout)
-    choice = (body.get("choices") or [{}])[0]
+    choices = body.get("choices") or []
+    if not choices:
+        raise ValueError("student endpoint returned empty choices")
+    choice = choices[0]
     msg = choice.get("message") or {}
     reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
     content = msg.get("content") or ""
-    text = f"<think>\n{reasoning}\n</think>\n{content}" if reasoning else content
-    lp_obj = choice.get("logprobs") or {}
-    lp_items = lp_obj.get("content") or []
-    tok_ids: list[int] = []
+    # Human-readable text ONLY for verification (code/math extraction); never re-tokenized!
+    text = f"<think>{reasoning}</think>{content}" if reasoning else content
+
+    prompt_tids = body.get("prompt_token_ids") or choice.get("prompt_token_ids")
+    comp_tids = choice.get("token_ids")
+    if prompt_tids is not None:
+        prompt_tids = [int(t) for t in prompt_tids]
+    if comp_tids is not None:
+        comp_tids = [int(t) for t in comp_tids]
+
+    lp_items = (choice.get("logprobs") or {}).get("content") or []
     old_lps: list[float] = []
+    lp_tids: list[int] = []
     for it in lp_items:
         if isinstance(it, dict) and it.get("logprob") is not None:
             old_lps.append(float(it["logprob"]))
             if it.get("token_id") is not None:
-                tok_ids.append(int(it["token_id"]))
-    return text, tok_ids, old_lps
+                lp_tids.append(int(it["token_id"]))
+            elif it.get("token") is not None:
+                lp_tids.append(parse_token_id_str(it["token"]))
+
+    if comp_tids is None and lp_tids:
+        comp_tids = lp_tids
+    if capture_logprobs and comp_tids is not None:
+        if len(old_lps) != len(comp_tids):
+            raise ValueError(
+                f"rollout old_logp length ({len(old_lps)}) != completion_token_ids length ({len(comp_tids)})"
+            )
+        if lp_tids and lp_tids != comp_tids:
+            raise ValueError("rollout logprobs token_ids do not match choice.token_ids")
+
+    think_end_rel = comp_tids.index(THINK_END_ID) if (comp_tids and THINK_END_ID in comp_tids) else None
+    return {
+        "text": text,
+        "reasoning": reasoning,
+        "content": content,
+        "prompt_token_ids": prompt_tids,
+        "completion_token_ids": comp_tids,
+        "old_logp": old_lps,
+        "finish_reason": choice.get("finish_reason"),
+        "think_end_rel": think_end_rel,
+    }
 
 
 def run_rollout_stage(
@@ -226,17 +335,18 @@ def run_rollout_stage(
     student_model: str,
     k: int = 1,
     workers: int = 8,
-    temperature: float = 0.6,
+    temperature: float = 1.0,
     max_tokens: int = 8192,
     effort: str = "high",
     timeout: float = 5.0,
     keep_only_verified: bool = False,
-    capture_logprobs: bool = False,
+    capture_logprobs: bool = True,
     resume: bool = False,
     api_key: str = "EMPTY",
+    request_timeout: float = 900.0,
     dry_run: bool = False,
 ) -> dict[str, int]:
-    """Generate ``T=2`` rollouts concurrently with ``--resume`` and streaming JSONL output."""
+    """Generate exact-token on-policy ``T=2`` rollouts concurrently with ``--resume``."""
     prompts = load_jsonl(input_jsonl)
     if dry_run:
         return {"total_prompts": len(prompts), "written": 0, "verified_pass": 0}
@@ -264,52 +374,43 @@ def run_rollout_stage(
             _, qid, rec = item
             prompt_text = _extract_prompt_text(rec)
             try:
-                comps: list[tuple[str, list[float]]] = []
-                if capture_logprobs:
-                    for _ in range(int(k)):
-                        txt, _, olp = sample_rollout_with_logprobs(
-                            server=student_server,
-                            model=student_model,
-                            prompt=prompt_text,
-                            temperature=temperature,
-                            max_tokens=max_tokens,
-                            effort=effort,
-                            api_key=api_key,
-                        )
-                        comps.append((txt, olp))
-                else:
-                    txts = sample_completions_openai(
+                rows_out = []
+                passed_n = 0
+                for j in range(int(k)):
+                    sample = sample_rollout_exact(
                         server=student_server,
                         model=student_model,
                         prompt=prompt_text,
-                        k=int(k),
                         temperature=temperature,
                         max_tokens=max_tokens,
                         effort=effort,
+                        capture_logprobs=capture_logprobs,
                         api_key=api_key,
+                        request_timeout=request_timeout,
                     )
-                    comps = [(t, []) for t in txts]
-
-                rows_out = []
-                passed_n = 0
-                for j, (comp, olp) in enumerate(comps):
-                    passed, status = _verify_rollout(rec, comp, timeout=timeout)
+                    passed, status = _verify_rollout(rec, sample["text"], timeout=timeout)
                     if passed:
                         passed_n += 1
                     if keep_only_verified and not passed:
                         continue
-                    row = {
+                    row: dict[str, Any] = {
                         "question_id": qid,
                         "rollout_idx": j,
                         "prompt": prompt_text,
-                        "completion": comp,
+                        "completion": sample["text"],
+                        "prompt_token_ids": sample["prompt_token_ids"],
+                        "completion_token_ids": sample["completion_token_ids"],
+                        "finish_reason": sample["finish_reason"],
+                        "think_end_rel": sample["think_end_rel"],
                         "verified_pass": bool(passed),
                         "verify_status": status,
                         "p_pass_t1": rec.get("p_pass_t1"),
+                        "language": rec.get("language") or rec.get("lang"),
                         "source": rec.get("source", "opdvr"),
+                        "effort": effort,
                     }
-                    if olp:
-                        row["old_logp"] = olp
+                    if sample["old_logp"]:
+                        row["old_logp"] = sample["old_logp"]
                     rows_out.append(row)
 
                 with lock:
@@ -340,19 +441,61 @@ def run_rollout_stage(
     return stats
 
 
+def _resolve_exact_ids(
+    rec: dict[str, Any],
+    *,
+    server: str,
+    model: str,
+    api_key: str,
+) -> tuple[list[int], int]:
+    """Return ``(full_token_ids, loss_start)`` from rollout token IDs (or via ``/tokenize`` for LUFFY text rows)."""
+    p_ids = rec.get("prompt_token_ids")
+    c_ids = rec.get("completion_token_ids")
+    if isinstance(p_ids, list) and isinstance(c_ids, list) and p_ids and c_ids:
+        return [int(x) for x in p_ids] + [int(x) for x in c_ids], len(p_ids)
+    # Fallback strictly for text-only LUFFY / legacy rows: use server's exact /tokenize chat template
+    effort = str(rec.get("effort") or "high")
+    p_tok = tokenize_messages(
+        server=server,
+        model=model,
+        messages=[{"role": "user", "content": str(rec["prompt"])}],
+        effort=effort,
+        api_key=api_key,
+    )
+    comp = str(rec.get("completion") or "")
+    # Strip leading <think> if prompt_token_ids already ends with <think>
+    if comp.startswith("<think>"):
+        comp = comp[len("<think>"):]
+        if comp.startswith("\n"):
+            comp = comp[1:]
+    c_tok = tokenize_text_no_special(server=server, model=model, text=comp, api_key=api_key)
+    return p_tok + c_tok, len(p_tok)
+
+
 def run_teacher_stage(
     *,
     rollouts_jsonl: str | Path,
     output_dir: str | Path,
     teacher_server: str,
     teacher_model: str,
-    top_k: int = 64,
+    top_k: int = 32,
     workers: int = 4,
     max_seq_len: int = 4096,
+    min_realized_hit_rate: float = 0.95,
+    skip_teacher: bool = False,
     api_key: str = "EMPTY",
     dry_run: bool = False,
-) -> dict[str, int]:
-    """Score ``T=2`` rollouts with ``T=3`` teacher top-K logprobs and write trainer-ready shards."""
+) -> dict[str, Any]:
+    """Score exact-token ``T=2`` rollouts with ``T=3`` teacher top-K logprobs and write trainer-ready shards.
+
+    Uses exact vLLM echo span ``topk[ls : s+1]`` (where ``topk[i]`` is the distribution predicting
+    ``tok_ids[i]``) and asserts that realized tokens appear in teacher top-K at >= ``min_realized_hit_rate``.
+    When ``skip_teacher=True``, writes exact ``rows_opdvr.jsonl`` + ``rows_opdvr.npz`` without
+    precomputed ``opdvr_shard_0000.npz`` so ``loop_sft_train.py`` computes the ``T=3`` teacher on the fly.
+    """
+    if not skip_teacher and int(top_k) > SPARK_TOPK_MAX:
+        raise ValueError(f"top_k={top_k} exceeds Spark TileLang limit ({SPARK_TOPK_MAX}); pass --top-k 32")
+
     rollouts = load_jsonl(rollouts_jsonl)
     if dry_run:
         return {"total_rollouts": len(rollouts), "scored": 0, "top_k": int(top_k)}
@@ -363,58 +506,73 @@ def run_teacher_stage(
     shard_arrays: dict[str, np.ndarray] = {}
     b20_arrays: dict[str, np.ndarray] = {}
     keys_list: list[str] = []
+    hit_rates: list[float] = []
     lock = threading.Lock()
     errors = 0
 
     def _score_one(rec: dict[str, Any]) -> None:
         nonlocal errors
         try:
-            prompt = str(rec["prompt"])
-            comp = str(rec["completion"])
-            ls = query_prompt_len_tokens(
-                server=teacher_server, model=teacher_model, prompt=prompt, api_key=api_key
-            )
-            tok_ids, topk_ids, topk_lps = query_teacher_topk_logprobs(
-                server=teacher_server,
-                model=teacher_model,
-                prompt=prompt,
-                completion=comp,
-                top_k=top_k,
-                api_key=api_key,
-            )
-            if len(tok_ids) > int(max_seq_len):
-                tok_ids = tok_ids[: int(max_seq_len)]
-                topk_ids = topk_ids[: int(max_seq_len)]
-                topk_lps = topk_lps[: int(max_seq_len)]
-            s = len(tok_ids) - 1
+            full_ids, ls = _resolve_exact_ids(rec, server=teacher_server, model=teacher_model, api_key=api_key)
+            if len(full_ids) > int(max_seq_len):
+                full_ids = full_ids[: int(max_seq_len)]
+            s = len(full_ids) - 1
             if ls >= s or s - ls < 8:
                 return
-            # Completion span predicting tok_ids[ls : s+1] from positions [ls-1 : s]
             n = s - ls + 1
+            tok_ids = np.asarray(full_ids, dtype=np.int32)
+            t_idx_span = t_lp_span = None
+            hit_rate = None
+            if not skip_teacher:
+                echo_ids, topk_ids, topk_lps = query_teacher_topk_logprobs(
+                    server=teacher_server,
+                    model=teacher_model,
+                    token_ids=full_ids,
+                    top_k=top_k,
+                    api_key=api_key,
+                )
+                # vLLM echo top_logprobs[i] predicts echo_ids[i] -> completion span is [ls : s+1]
+                t_idx_span = topk_ids[ls : s + 1]
+                t_lp_span = topk_lps[ls : s + 1]
+                realized = echo_ids[ls : s + 1]
+                hits = np.any(t_idx_span == realized[:, None], axis=1)
+                hit_rate = float(np.mean(hits))
+                if hit_rate < float(min_realized_hit_rate):
+                    raise RuntimeError(
+                        f"teacher alignment check failed on {rec.get('question_id')}: "
+                        f"realized-in-topk={hit_rate:.3f} < {min_realized_hit_rate:.3f} (possible position shift!)"
+                    )
+
             rel = np.arange(n, dtype=np.int64)
-            t_idx_span = topk_ids[ls - 1 : s]
-            t_lp_span = topk_lps[ls - 1 : s]
+            comp_slice = full_ids[ls:]
+            think_end = (ls + comp_slice.index(THINK_END_ID)) if THINK_END_ID in comp_slice else None
+            think_tokens = (think_end - ls) if think_end is not None else 0
             key = _tokens_hex(tok_ids[:-1])
             with lock:
                 skey = f"s{len(rows_out)}"
-                shard_arrays[f"{skey}_topk_ids"] = t_idx_span.astype(np.int32)
-                shard_arrays[f"{skey}_topk_logprobs"] = t_lp_span.astype(np.float16)
-                shard_arrays[f"{skey}_topk_rel"] = rel
+                if not skip_teacher and t_idx_span is not None and t_lp_span is not None:
+                    shard_arrays[f"{skey}_topk_ids"] = t_idx_span.astype(np.int32)
+                    shard_arrays[f"{skey}_topk_logprobs"] = t_lp_span.astype(np.float16)
+                    shard_arrays[f"{skey}_topk_rel"] = rel
+                if hit_rate is not None:
+                    hit_rates.append(hit_rate)
                 b20_arrays[key] = tok_ids[:-1].astype(np.int32)
                 keys_list.append(key)
-                rows_out.append(
-                    {
-                        "id": f"{rec.get('question_id', skey)}_{rec.get('rollout_idx', 0)}",
-                        "shard_key": skey,
-                        "key": key,
-                        "kind": "sup",
-                        "source": str(rec.get("source", "opdvr")),
-                        "input_ids": [int(x) for x in tok_ids.tolist()],
-                        "loss_start": int(ls),
-                        "verified_pass": bool(rec.get("verified_pass", True)),
-                        "top_k": int(top_k),
-                    }
-                )
+                row_rec: dict[str, Any] = {
+                    "id": f"{rec.get('question_id', skey)}_{rec.get('rollout_idx', 0)}",
+                    "shard_key": skey,
+                    "key": key,
+                    "kind": "sup",
+                    "mode": "think" if think_end is not None else "direct",
+                    "source": str(rec.get("source", "opdvr")),
+                    "input_ids": [int(x) for x in tok_ids.tolist()],
+                    "loss_start": int(ls),
+                    "think_end": think_end,
+                    "think_tokens": int(think_tokens),
+                    "verified_pass": bool(rec.get("verified_pass", True)),
+                    "top_k": int(top_k),
+                }
+                rows_out.append(row_rec)
         except Exception as exc:  # noqa: BLE001
             with lock:
                 errors += 1
@@ -423,14 +581,43 @@ def run_teacher_stage(
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
         list(ex.map(_score_one, rollouts))
 
-    np.savez_compressed(out / "opdvr_shard_0000.npz", **shard_arrays)
+    if shard_arrays:
+        np.savez_compressed(out / "opdvr_shard_0000.npz", **shard_arrays)
     np.savez(out / "rows_opdvr.npz", **b20_arrays)
     (out / "keys.txt").write_text("\n".join(keys_list) + ("\n" if keys_list else ""), encoding="utf-8")
     with (out / "rows_opdvr.jsonl").open("w", encoding="utf-8") as fh:
         for r in rows_out:
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
 
-    return {"total_rollouts": len(rollouts), "scored": len(rows_out), "errors": errors, "top_k": int(top_k)}
+    return {
+        "total_rollouts": len(rollouts),
+        "scored": len(rows_out),
+        "errors": errors,
+        "top_k": int(top_k),
+        "mean_realized_hit_rate": round(float(np.mean(hit_rates)), 4) if hit_rates else None,
+    }
+
+
+def compute_rloo_shrinkage_advantages(
+    rewards: Sequence[float],
+    r_t1: float,
+    *,
+    shrinkage_kappa: float = 1.5,
+) -> np.ndarray:
+    """Compute unbiased leave-one-out shrinkage advantages:
+        b_i = (sum_{j != i} r_j + kappa * r_t1) / (G - 1 + kappa),  adv_i = r_i - b_i
+    Unlike ``(r - r_t1) - mean(r - r_t1)``, ``r_t1`` does NOT cancel out and genuinely reduces variance
+    and rewards all-pass groups on hard prompts where ``T=1`` failed (``r_t1 == 0``)."""
+    r = np.asarray(rewards, dtype=np.float64)
+    g_n = len(r)
+    if g_n == 0:
+        return np.zeros((0,), dtype=np.float64)
+    if g_n == 1:
+        return r - float(r_t1)
+    kappa = max(0.0, float(shrinkage_kappa))
+    tot = float(np.sum(r))
+    b = (tot - r + kappa * float(r_t1)) / float(g_n - 1 + kappa)
+    return r - b
 
 
 def build_rltt_dataset(
@@ -443,14 +630,18 @@ def build_rltt_dataset(
     tokenizer_model: str,
     max_seq_len: int = 4096,
     length_bonus: float = 0.15,
+    rloo_shrinkage_kappa: float = 1.5,
+    drop_truncated: bool = True,
     api_key: str = "EMPTY",
     dry_run: bool = False,
 ) -> dict[str, int]:
-    """Compute exact group-centered Dr.GRPO counterfactual advantages and pack RLTT+SAPO shards.
+    """Compute RLOO-shrinkage counterfactual advantages and pack exact-token RLTT+SAPO shards.
 
-    When ``length_bonus > 0``, verified passing rollouts receive a pass-gated conciseness
-    bonus ``R = 1.0 + length_bonus * (1 - len/max_len)`` (failing rollouts always get ``0.0``),
-    teaching token compression strictly on verified-correct traces.
+    - Excludes any unverifiable rollout (``verify_status == 'unverifiable'``).
+    - When ``drop_truncated=True`` (default), drops rollouts with ``finish_reason == 'length'``
+      or ``len(input_ids) > max_seq_len`` so RL rewards never depend on tokens cut off at training time.
+    - Pass-gated conciseness bonus ``R = 1.0 + length_bonus * (1 - len/max_len)`` on verified passes.
+    - Asserts exact ``len(old_logp) == len(completion_token_ids)`` when ``old_logp`` is present.
     """
     rollouts = load_jsonl(rollouts_jsonl)
     if dry_run:
@@ -463,9 +654,8 @@ def build_rltt_dataset(
             qid = str(rec.get("question_id") or rec.get("id") or "")
             if qid and rec.get("p_pass_t1") is not None:
                 t1_map[qid] = float(rec["p_pass_t1"])
-            if qid and rec.get("completion") and rec.get("pass_count", 0) > 0:
+            if qid and rec.get("completion") and (rec.get("passed", 0) > 0 or rec.get("pass_count", 0) > 0):
                 luffy_by_qid[qid] = rec
-    # Prefer certified mini order-stats shortest winners when supplied
     if luffy_jsonl and Path(luffy_jsonl).is_file():
         for rec in load_jsonl(luffy_jsonl):
             qid = str(rec.get("question_id") or rec.get("id") or "")
@@ -473,39 +663,38 @@ def build_rltt_dataset(
                 luffy_by_qid[qid] = rec
     luffy_rows = list(luffy_by_qid.values())
 
-    # Group rollouts by question_id and compute group-centered Dr.GRPO counterfactual advantage
     by_qid: dict[str, list[dict[str, Any]]] = {}
+    dropped_unverifiable = 0
     for r in rollouts:
+        if r.get("verify_status") == "unverifiable":
+            dropped_unverifiable += 1
+            continue
         qid = str(r.get("question_id", ""))
         by_qid.setdefault(qid, []).append(r)
 
     scored_items: list[tuple[dict[str, Any], float, bool]] = []
     lb = max(0.0, float(length_bonus))
     for qid, grp in by_qid.items():
-        r_t1 = float(t1_map.get(qid, grp[0].get("p_pass_t1") or 0.0))
-        lens = [max(1, len(str(r.get("completion", "")))) for r in grp]
+        r_t1 = float(t1_map.get(qid, grp[0].get("p_pass_t1") if grp[0].get("p_pass_t1") is not None else 0.0))
+        lens = [
+            max(1, len(r["completion_token_ids"]) if r.get("completion_token_ids") else len(str(r.get("completion", ""))))
+            for r in grp
+        ]
         max_len = float(max(lens))
         min_len = float(min(lens))
         all_pass = all(bool(r.get("verified_pass")) for r in grp)
-        # On all-pass groups, only apply length-compression signal if length spread >= 25%
         eff_lb = lb if (not all_pass or (max_len / min_len) >= 1.25) else 0.0
-        rewards = []
-        for r, ln in zip(grp, lens):
-            if r.get("verified_pass"):
-                rewards.append(1.0 + eff_lb * (1.0 - float(ln) / max_len))
-            else:
-                rewards.append(0.0)
-        r_eff = np.asarray(rewards, dtype=np.float64) - r_t1
-        mu = float(np.mean(r_eff)) if len(r_eff) > 1 else 0.0
-        advs = r_eff - mu
+        rewards = [
+            (1.0 + eff_lb * (1.0 - float(ln) / max_len)) if r.get("verified_pass") else 0.0
+            for r, ln in zip(grp, lens)
+        ]
+        advs = compute_rloo_shrinkage_advantages(rewards, r_t1, shrinkage_kappa=rloo_shrinkage_kappa)
         if float(np.max(np.abs(advs))) < 1e-6:
-            # Skip zero-variance groups unless we have a LUFFY rescue trace
             continue
         for r, adv in zip(grp, advs):
             if abs(float(adv)) > 1e-6:
                 scored_items.append((r, float(adv), False))
 
-    # Mix in LUFFY off-policy verified winners for 0/G groups
     solved_qids = {qid for qid, grp in by_qid.items() if any(r.get("verified_pass") for r in grp)}
     for lr in luffy_rows:
         qid = str(lr.get("question_id") or lr.get("id") or "")
@@ -518,6 +707,9 @@ def build_rltt_dataset(
                         "rollout_idx": "luffy",
                         "prompt": _extract_prompt_text(lr),
                         "completion": lr["completion"],
+                        "prompt_token_ids": lr.get("prompt_token_ids"),
+                        "completion_token_ids": lr.get("completion_token_ids"),
+                        "effort": lr.get("effort", "high"),
                         "verified_pass": True,
                         "source": "luffy_offpolicy",
                     },
@@ -532,31 +724,38 @@ def build_rltt_dataset(
     shard_arrays: dict[str, np.ndarray] = {}
     b20_arrays: dict[str, np.ndarray] = {}
     keys_list: list[str] = []
+    dropped_truncated = 0
 
     for rec, adv, is_off in scored_items:
-        prompt = str(rec["prompt"])
-        comp = str(rec["completion"])
-        ls = query_prompt_len_tokens(
-            server=tokenizer_server, model=tokenizer_model, prompt=prompt, api_key=api_key
-        )
-        tok_ids, _, _ = query_teacher_topk_logprobs(
-            server=tokenizer_server,
-            model=tokenizer_model,
-            prompt=prompt,
-            completion=comp,
-            top_k=1,
-            api_key=api_key,
-        )
-        if len(tok_ids) > int(max_seq_len):
-            tok_ids = tok_ids[: int(max_seq_len)]
-        s = len(tok_ids) - 1
+        if drop_truncated and not is_off and rec.get("finish_reason") == "length":
+            dropped_truncated += 1
+            continue
+        full_ids, ls = _resolve_exact_ids(rec, server=tokenizer_server, model=tokenizer_model, api_key=api_key)
+        if len(full_ids) > int(max_seq_len):
+            if drop_truncated:
+                dropped_truncated += 1
+                continue
+            full_ids = full_ids[: int(max_seq_len)]
+        s = len(full_ids) - 1
         if ls >= s or s - ls < 8:
             continue
         n = s - ls + 1
+        tok_ids = np.asarray(full_ids, dtype=np.int32)
         key = _tokens_hex(tok_ids[:-1])
         skey = f"r{len(rows_out)}"
-        if rec.get("old_logp") and len(rec["old_logp"]) >= n:
-            shard_arrays[f"{skey}_old_logp"] = np.asarray(rec["old_logp"][:n], dtype=np.float32)
+        if rec.get("old_logp") and not is_off:
+            olp = rec["old_logp"]
+            if len(olp) != n:
+                raise ValueError(
+                    f"RLTT old_logp length ({len(olp)}) != completion span ({n}) on {rec.get('question_id')}; "
+                    f"refusing silent truncation"
+                )
+            shard_arrays[f"{skey}_old_logp"] = np.asarray(olp, dtype=np.float32)
+
+        comp_slice = full_ids[ls:]
+        think_end = (ls + comp_slice.index(THINK_END_ID)) if THINK_END_ID in comp_slice else None
+        think_tokens = (think_end - ls) if think_end is not None else 0
+
         b20_arrays[key] = tok_ids[:-1].astype(np.int32)
         keys_list.append(key)
         rows_out.append(
@@ -565,9 +764,12 @@ def build_rltt_dataset(
                 "shard_key": skey,
                 "key": key,
                 "kind": "sup",
+                "mode": "think" if think_end is not None else "direct",
                 "source": str(rec.get("source", "rltt")),
                 "input_ids": [int(x) for x in tok_ids.tolist()],
                 "loss_start": int(ls),
+                "think_end": think_end,
+                "think_tokens": int(think_tokens),
                 "advantage": float(adv),
                 "off_policy": bool(is_off),
                 "verified_pass": bool(rec.get("verified_pass", False)),
@@ -581,7 +783,13 @@ def build_rltt_dataset(
         for r in rows_out:
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
 
-    return {"total_rollouts": len(rollouts), "packed": len(rows_out), "luffy_added": sum(1 for r in rows_out if r["off_policy"])}
+    return {
+        "total_rollouts": len(rollouts),
+        "packed": len(rows_out),
+        "luffy_added": sum(1 for r in rows_out if r["off_policy"]),
+        "dropped_truncated": dropped_truncated,
+        "dropped_unverifiable": dropped_unverifiable,
+    }
 
 
 def score_opdvr_shards(
@@ -592,24 +800,22 @@ def score_opdvr_shards(
     student_model: str,
     teacher_server: str,
     teacher_model: str,
-    top_k: int = 64,
-    temperature: float = 0.6,
+    top_k: int = 32,
+    temperature: float = 1.0,
     max_tokens: int = 8192,
     effort: str = "high",
     timeout: float = 5.0,
     keep_only_verified: bool = False,
+    min_realized_hit_rate: float = 0.95,
     api_key: str = "EMPTY",
     dry_run: bool = False,
 ) -> dict[str, int]:
-    """Generate ``T=2`` rollouts, verify them, score with ``T=3``/LoopCD teacher, save shards."""
+    """Single-pass convenience wrapper: sample exact-token rollouts, verify, score with teacher, save shards."""
     prompts = load_jsonl(input_jsonl)
     if dry_run:
-        return {
-            "total_prompts": len(prompts),
-            "scored": 0,
-            "verified_pass": 0,
-            "top_k": int(top_k),
-        }
+        return {"total_prompts": len(prompts), "scored": 0, "verified_pass": 0, "top_k": int(top_k)}
+    if int(top_k) > SPARK_TOPK_MAX:
+        raise ValueError(f"top_k={top_k} exceeds Spark TileLang limit ({SPARK_TOPK_MAX})")
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -623,45 +829,54 @@ def score_opdvr_shards(
     for idx, rec in enumerate(prompts):
         qid = str(rec.get("question_id", f"q_{idx}"))
         prompt_text = _extract_prompt_text(rec)
-        comps = sample_completions_openai(
+        sample = sample_rollout_exact(
             server=student_server,
             model=student_model,
             prompt=prompt_text,
-            k=1,
             temperature=temperature,
             max_tokens=max_tokens,
             effort=effort,
+            capture_logprobs=False,
             api_key=api_key,
         )
-        completion = comps[0] if comps else ""
-        passed, status = _verify_rollout(rec, completion, timeout=timeout)
+        passed, status = _verify_rollout(rec, sample["text"], timeout=timeout)
         if passed:
             verified_pass += 1
         if keep_only_verified and not passed:
             continue
 
+        full_ids = list(sample["prompt_token_ids"] or []) + list(sample["completion_token_ids"] or [])
+        ls = len(sample["prompt_token_ids"] or [])
         tok_ids, topk_ids, topk_lps = query_teacher_topk_logprobs(
             server=teacher_server,
             model=teacher_model,
-            prompt=prompt_text,
-            completion=completion,
+            token_ids=full_ids,
             top_k=top_k,
             api_key=api_key,
         )
+        s = len(tok_ids) - 1
+        t_idx_span = topk_ids[ls : s + 1]
+        t_lp_span = topk_lps[ls : s + 1]
+        hit_rate = float(np.mean(np.any(t_idx_span == tok_ids[ls : s + 1, None], axis=1)))
+        if hit_rate < float(min_realized_hit_rate):
+            raise RuntimeError(f"teacher alignment failed on {qid}: hit_rate={hit_rate:.3f}")
+
         key_pfx = f"s{len(meta_rows)}"
         arrays[f"{key_pfx}_token_ids"] = tok_ids
-        arrays[f"{key_pfx}_topk_ids"] = topk_ids
-        arrays[f"{key_pfx}_topk_logprobs"] = topk_lps
+        arrays[f"{key_pfx}_topk_ids"] = t_idx_span
+        arrays[f"{key_pfx}_topk_logprobs"] = t_lp_span
         meta_rows.append(
             {
                 "shard_key": key_pfx,
                 "question_id": qid,
                 "prompt": prompt_text,
-                "completion": completion,
+                "completion": sample["text"],
+                "loss_start": ls,
                 "verified_pass": bool(passed),
                 "verify_status": status,
                 "seq_len": int(tok_ids.shape[0]),
                 "top_k": int(top_k),
+                "realized_hit_rate": round(hit_rate, 4),
             }
         )
 
@@ -680,7 +895,7 @@ def score_opdvr_shards(
 
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(
-        description="Spark Stage-1.5 OPDVR & Stage-2 RLTT+SAPO rollout/teacher scorer."
+        description="Spark Stage-1.5 OPDVR & Stage-2 RLTT+SAPO exact-token rollout/teacher scorer."
     )
     p.add_argument("--stage", choices=("both", "rollout", "teacher", "rltt"), default="both")
     p.add_argument("--input-jsonl", type=Path, required=True)
@@ -694,15 +909,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--teacher-model", type=str, default="deepseek-v4.1-flash")
     p.add_argument("--k", type=int, default=1)
     p.add_argument("--workers", type=int, default=8)
-    p.add_argument("--top-k", type=int, default=64)
+    p.add_argument("--top-k", type=int, default=32)
     p.add_argument("--max-seq-len", type=int, default=4096)
-    p.add_argument("--length-bonus", type=float, default=0.15, help="Pass-gated length compression bonus in --stage rltt.")
-    p.add_argument("--temperature", type=float, default=0.6)
+    p.add_argument("--length-bonus", type=float, default=0.15, help="Pass-gated length bonus in --stage rltt.")
+    p.add_argument("--rloo-shrinkage-kappa", type=float, default=1.5, help="RLOO shrinkage toward T=1 baseline.")
+    p.add_argument("--keep-truncated", action="store_true", help="Do not drop length-truncated rollouts in RLTT.")
+    p.add_argument("--skip-teacher", action="store_true", help="Skip Spark echo teacher (use MLX on-the-fly T=3).")
+    p.add_argument("--min-realized-hit-rate", type=float, default=0.95)
+    p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--max-tokens", type=int, default=8192)
+    p.add_argument("--request-timeout", type=float, default=900.0)
     p.add_argument("--effort", type=str, default="high")
     p.add_argument("--timeout", type=float, default=5.0)
     p.add_argument("--keep-only-verified", action="store_true")
-    p.add_argument("--capture-logprobs", action="store_true")
+    p.add_argument("--no-capture-logprobs", action="store_true")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--api-key", type=str, default=os.environ.get("OPENAI_API_KEY", "EMPTY"))
     p.add_argument("--dry-run", action="store_true")
@@ -722,12 +942,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             effort=args.effort,
             timeout=args.timeout,
             keep_only_verified=args.keep_only_verified,
-            capture_logprobs=args.capture_logprobs,
+            capture_logprobs=not args.no_capture_logprobs,
             resume=args.resume,
             api_key=args.api_key,
+            request_timeout=args.request_timeout,
             dry_run=args.dry_run,
         )
     elif args.stage == "teacher":
+        if args.output_dir is None:
+            raise SystemExit("--output-dir is required for --stage teacher")
         stats = run_teacher_stage(
             rollouts_jsonl=args.input_jsonl,
             output_dir=args.output_dir,
@@ -736,10 +959,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             top_k=args.top_k,
             workers=args.workers,
             max_seq_len=args.max_seq_len,
+            min_realized_hit_rate=args.min_realized_hit_rate,
+            skip_teacher=args.skip_teacher,
             api_key=args.api_key,
             dry_run=args.dry_run,
         )
     elif args.stage == "rltt":
+        if args.output_dir is None:
+            raise SystemExit("--output-dir is required for --stage rltt")
         stats = build_rltt_dataset(
             rollouts_jsonl=args.input_jsonl,
             t1_baseline_jsonl=args.t1_baseline_jsonl,
@@ -749,10 +976,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             tokenizer_model=args.teacher_model,
             max_seq_len=args.max_seq_len,
             length_bonus=args.length_bonus,
+            rloo_shrinkage_kappa=args.rloo_shrinkage_kappa,
+            drop_truncated=not args.keep_truncated,
             api_key=args.api_key,
             dry_run=args.dry_run,
         )
     else:
+        if args.output_dir is None:
+            raise SystemExit("--output-dir is required for --stage both")
         stats = score_opdvr_shards(
             input_jsonl=args.input_jsonl,
             output_dir=args.output_dir,
@@ -766,6 +997,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             effort=args.effort,
             timeout=args.timeout,
             keep_only_verified=args.keep_only_verified,
+            min_realized_hit_rate=args.min_realized_hit_rate,
             api_key=args.api_key,
             dry_run=args.dry_run,
         )

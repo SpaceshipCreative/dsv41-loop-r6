@@ -387,6 +387,9 @@ def run_cpp_tests(
         return False, "missing_compiler:g++"
 
     env = {"PATH": os.environ.get("PATH", "")}
+    for key in ("HOME", "TS_TYPE_ROOTS", "NODE_PATH", "TMPDIR"):
+        if os.environ.get(key):
+            env[key] = os.environ[key]
     with tempfile.TemporaryDirectory(prefix="r6_cpp_") as tmpdir:
         tmp = Path(tmpdir)
         src_path = tmp / "solution.cpp"
@@ -450,6 +453,9 @@ def run_rust_tests(
         return False, "missing_compiler:rustc"
 
     env = {"PATH": os.environ.get("PATH", "")}
+    for key in ("HOME", "TS_TYPE_ROOTS", "NODE_PATH", "TMPDIR"):
+        if os.environ.get(key):
+            env[key] = os.environ[key]
     with tempfile.TemporaryDirectory(prefix="r6_rs_") as tmpdir:
         tmp = Path(tmpdir)
         src_path = tmp / "solution.rs"
@@ -510,6 +516,9 @@ def run_ts_tests(
         return False, "missing_runtime:node"
 
     env = {"PATH": os.environ.get("PATH", "")}
+    for key in ("HOME", "TS_TYPE_ROOTS", "NODE_PATH", "TMPDIR"):
+        if os.environ.get(key):
+            env[key] = os.environ[key]
     with tempfile.TemporaryDirectory(prefix="r6_ts_") as tmpdir:
         tmp = Path(tmpdir)
         src_path = tmp / "solution.ts"
@@ -1561,8 +1570,16 @@ def generate_synthetic_multihop_rows(
 
 
 def _build_messages(
-    prompt: str, effort: str, *, lang: str = "python", hint: str | None = None
+    prompt: str,
+    effort: str,
+    *,
+    lang: str = "python",
+    hint: str | None = None,
+    raw_user_prompt: bool = False,
 ) -> list[dict[str, str]]:
+    user_content = prompt if not hint else f"{prompt}\n\nConceptual hint: {hint}"
+    if raw_user_prompt:
+        return [{"role": "user", "content": user_content}]
     if effort == "direct":
         sys_msg = (
             f"Solve the problem directly and concisely. When writing code, output "
@@ -1573,7 +1590,6 @@ def _build_messages(
             "You are an expert problem solver. Think carefully, verify edge cases, "
             f"and provide a clean final solution (in a ```{lang}``` block if coding)."
         )
-    user_content = prompt if not hint else f"{prompt}\n\nConceptual hint: {hint}"
     return [
         {"role": "system", "content": sys_msg},
         {"role": "user", "content": user_content},
@@ -1617,7 +1633,9 @@ def sample_completions_openai(
     lang: str = "python",
     api_key: str = "EMPTY",
     hint: str | None = None,
-    request_timeout: float = 300.0,
+    request_timeout: float = 900.0,
+    split_n1: bool = False,
+    raw_user_prompt: bool = False,
 ) -> list[str]:
     """Query an OpenAI-compatible ``/chat/completions`` endpoint for ``k`` samples."""
     url = f"{server.rstrip('/')}/chat/completions"
@@ -1628,7 +1646,7 @@ def sample_completions_openai(
     msg_list = (
         list(messages)
         if messages is not None
-        else _build_messages(prompt, effort, lang=lang, hint=hint)
+        else _build_messages(prompt, effort, lang=lang, hint=hint, raw_user_prompt=raw_user_prompt)
     )
 
     is_openrouter = "openrouter.ai" in server.lower()
@@ -1666,7 +1684,12 @@ def sample_completions_openai(
                     time.sleep(min(2.0 * (2**attempt), 15.0))
                     continue
                 raise
-            except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+            except TimeoutError:
+                # Never retry long generation timeouts 4x; fail fast so GPU isn't wasted.
+                raise
+            except (urllib.error.URLError, ValueError) as exc:
+                if isinstance(getattr(exc, "reason", None), TimeoutError):
+                    raise
                 last_exc = exc
                 if attempt < 3:
                     time.sleep(min(1.5 * (2**attempt), 10.0))
@@ -1675,8 +1698,7 @@ def sample_completions_openai(
         assert last_exc is not None
         raise last_exc
 
-    if is_openrouter and k > 1:
-        # OpenRouter returns 1 choice per request; fan out k calls concurrently
+    if (is_openrouter or split_n1) and k > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=int(k)) as pool:
             futs = [pool.submit(_call, 1) for _ in range(int(k))]
             samples: list[str] = []
@@ -2041,6 +2063,10 @@ def mine_dataset(
     max_kept: int = 0,
     log_every: int = 25,
     save_retention_jsonl: str | Path | None = None,
+    save_zero_pass_jsonl: str | Path | None = None,
+    request_timeout: float = 900.0,
+    split_n1: bool = False,
+    raw_user_prompt: bool = False,
     dry_run: bool = False,
 ) -> dict[str, int]:
     """End-to-end Best-of-N hard-boundary multi-language / multi-domain mining pipeline."""
@@ -2237,6 +2263,9 @@ def mine_dataset(
                 effort=effort,
                 lang=rec_lang,
                 api_key=api_key,
+                request_timeout=request_timeout,
+                split_n1=split_n1,
+                raw_user_prompt=raw_user_prompt,
             )
             outcome = select_boundary_hard_winner(
                 rec,
@@ -2310,10 +2339,15 @@ def mine_dataset(
 
     file_mode = "a" if resume else "w"
     ret_fh = None
+    zero_fh = None
     if save_retention_jsonl is not None:
         rp = Path(save_retention_jsonl)
         rp.parent.mkdir(parents=True, exist_ok=True)
         ret_fh = rp.open("a" if resume else "w", encoding="utf-8")
+    if save_zero_pass_jsonl is not None:
+        zp = Path(save_zero_pass_jsonl)
+        zp.parent.mkdir(parents=True, exist_ok=True)
+        zero_fh = zp.open("a" if resume else "w", encoding="utf-8")
     try:
       with out_path.open(file_mode, encoding="utf-8") as out_fh, seen_path.open(
           "a", encoding="utf-8"
@@ -2339,6 +2373,20 @@ def mine_dataset(
                         stop_event.set()
                 elif outcome.reason.startswith("too_hard"):
                     too_hard += 1
+                    if zero_fh is not None:
+                        zrec = {
+                            "question_id": outcome.question_id,
+                            "mode": eff_mode,
+                            "effort": effort,
+                            "passed": int(outcome.passed),
+                            "total": int(outcome.total),
+                            "p_pass_t1": round(float(outcome.passed) / max(1, int(outcome.total)), 4),
+                            "reason": outcome.reason,
+                        }
+                        if isinstance(outcome.record, dict) and outcome.record.get("test_stderr"):
+                            zrec["test_stderr"] = str(outcome.record["test_stderr"])[:500]
+                        zero_fh.write(json.dumps(zrec, ensure_ascii=False) + "\n")
+                        zero_fh.flush()
                 elif outcome.reason.startswith("too_easy"):
                     too_easy += 1
                     if ret_fh is not None and outcome.record is not None:
@@ -2378,6 +2426,8 @@ def mine_dataset(
     finally:
         if ret_fh is not None:
             ret_fh.close()
+        if zero_fh is not None:
+            zero_fh.close()
 
     return {
         "total_input": len(prompts),
@@ -2468,6 +2518,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional JSONL to save easy (too_easy) T=1 passing traces as HaltProbe retention anchors.",
     )
+    p.add_argument(
+        "--save-zero-pass-jsonl",
+        type=Path,
+        default=None,
+        help="Optional JSONL to record 0/k (too_hard) prompts with p_pass_t1=0.0 for RLTT baselines.",
+    )
+    p.add_argument("--request-timeout", type=float, default=900.0)
+    p.add_argument(
+        "--split-n1",
+        action="store_true",
+        help="Fan out k concurrent n=1 requests instead of one n=k request (prevents batch timeouts).",
+    )
+    p.add_argument(
+        "--raw-user-prompt",
+        action="store_true",
+        help="Send a single user message without extra system prompt (matches score_opdvr_spark rollouts).",
+    )
     p.add_argument("--dry-run", action="store_true")
     return p
 
@@ -2515,6 +2582,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_kept=args.max_kept,
         log_every=args.log_every,
         save_retention_jsonl=args.save_retention_jsonl,
+        save_zero_pass_jsonl=args.save_zero_pass_jsonl,
+        request_timeout=args.request_timeout,
+        split_n1=args.split_n1,
+        raw_user_prompt=args.raw_user_prompt,
         dry_run=args.dry_run,
     )
     print(json.dumps(stats, indent=2))
