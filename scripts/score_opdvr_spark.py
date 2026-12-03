@@ -441,10 +441,16 @@ def build_rltt_dataset(
     tokenizer_server: str,
     tokenizer_model: str,
     max_seq_len: int = 4096,
+    length_bonus: float = 0.15,
     api_key: str = "EMPTY",
     dry_run: bool = False,
 ) -> dict[str, int]:
-    """Compute exact group-centered Dr.GRPO counterfactual advantages and pack RLTT+SAPO shards."""
+    """Compute exact group-centered Dr.GRPO counterfactual advantages and pack RLTT+SAPO shards.
+
+    When ``length_bonus > 0``, verified passing rollouts receive a pass-gated conciseness
+    bonus ``R = 1.0 + length_bonus * (1 - len/max_len)`` (failing rollouts always get ``0.0``),
+    teaching token compression strictly on verified-correct traces.
+    """
     rollouts = load_jsonl(rollouts_jsonl)
     if dry_run:
         return {"total_rollouts": len(rollouts), "packed": 0}
@@ -466,9 +472,22 @@ def build_rltt_dataset(
         by_qid.setdefault(qid, []).append(r)
 
     scored_items: list[tuple[dict[str, Any], float, bool]] = []
+    lb = max(0.0, float(length_bonus))
     for qid, grp in by_qid.items():
         r_t1 = float(t1_map.get(qid, grp[0].get("p_pass_t1") or 0.0))
-        r_eff = np.asarray([1.0 if r.get("verified_pass") else 0.0 for r in grp], dtype=np.float64) - r_t1
+        lens = [max(1, len(str(r.get("completion", "")))) for r in grp]
+        max_len = float(max(lens))
+        min_len = float(min(lens))
+        all_pass = all(bool(r.get("verified_pass")) for r in grp)
+        # On all-pass groups, only apply length-compression signal if length spread >= 25%
+        eff_lb = lb if (not all_pass or (max_len / min_len) >= 1.25) else 0.0
+        rewards = []
+        for r, ln in zip(grp, lens):
+            if r.get("verified_pass"):
+                rewards.append(1.0 + eff_lb * (1.0 - float(ln) / max_len))
+            else:
+                rewards.append(0.0)
+        r_eff = np.asarray(rewards, dtype=np.float64) - r_t1
         mu = float(np.mean(r_eff)) if len(r_eff) > 1 else 0.0
         advs = r_eff - mu
         if float(np.max(np.abs(advs))) < 1e-6:
@@ -668,6 +687,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--top-k", type=int, default=64)
     p.add_argument("--max-seq-len", type=int, default=4096)
+    p.add_argument("--length-bonus", type=float, default=0.15, help="Pass-gated length compression bonus in --stage rltt.")
     p.add_argument("--temperature", type=float, default=0.6)
     p.add_argument("--max-tokens", type=int, default=8192)
     p.add_argument("--effort", type=str, default="high")
@@ -718,6 +738,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             tokenizer_server=args.teacher_server,
             tokenizer_model=args.teacher_model,
             max_seq_len=args.max_seq_len,
+            length_bonus=args.length_bonus,
             api_key=args.api_key,
             dry_run=args.dry_run,
         )
