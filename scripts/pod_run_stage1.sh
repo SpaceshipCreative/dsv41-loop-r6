@@ -153,12 +153,24 @@ PYEOF
 
 # 8. Launch Round 1 R6-53M SFT + REDI (LoRA-Muon + FAMO + GoRA + RLD + HaltProbe + EMA)
 OUT_DIR="/workspace/runs/r6_${PRESET}_stage1"
-mkdir -p "${OUT_DIR}"
+mkdir -p /workspace/runs
+RESUME_ARGS=()
+if [[ -d "${OUT_DIR}/ckpt" ]]; then
+  LAST_CKPT="$(ls -1d "${OUT_DIR}"/ckpt/step-* 2>/dev/null | sort | tail -n1 || true)"
+  if [[ -n "${LAST_CKPT}" ]]; then
+    RESUME_ARGS=(--resume "${LAST_CKPT}")
+  else
+    rm -rf "${OUT_DIR}"
+  fi
+else
+  rm -rf "${OUT_DIR}"
+fi
 PYTHONPATH=/workspace/mlx-stq-trainer/src "${PY}" /workspace/mlx-stq-trainer/tools/loop_sft_train.py \
   --pack /workspace/dsv41_mxfp4 \
   --entries /workspace/b20_mxfp4_entries \
   --rows /workspace/loopdata/rows.clean.jsonl \
   --out "${OUT_DIR}" \
+  "${RESUME_ARGS[@]}" \
   --preset "${PRESET}" \
   --stage sft \
   --optimizer lora_muon \
@@ -185,7 +197,7 @@ PYTHONPATH=/workspace/mlx-stq-trainer/src "${PY}" /workspace/mlx-stq-trainer/too
   --val-rows 24 \
   --independent-cursors \
   --no-power-check \
-  2>&1 | tee -a "${OUT_DIR}/train_stdout.log"
+  2>&1 | tee -a "/workspace/runs/r6_${PRESET}_stage1_stdout.log"
 
 # 9. Export sushi-dsv41-loop-v2 bundle (EMA + raw) & validate
 FINAL_CKPT="$(ls -1d "${OUT_DIR}"/ckpt/step-* | sort | tail -n1)"
