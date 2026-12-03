@@ -82,7 +82,7 @@ run_domain "math" \
   --save-retention-jsonl "${RET_JSONL}" \
   --mode math --k 4 --min-pass 1 --max-pass 3 \
   --max-tokens 4096 --effort low --workers "${WORKERS}" \
-  --hint-retry-zero-pass --synthetic-multihop-ratio 0.0 \
+  --synthetic-multihop-ratio 0.0 \
   --max-kept "${TARGET_MATH:-225}"
 
 # 3. Graduate STEM / Law / Med / Logic (14%: SuperGPQA, MMLU-Pro, 3-perm shuffled MC)
