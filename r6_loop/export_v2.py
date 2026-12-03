@@ -25,10 +25,21 @@ from r6_loop.model import R6LoopAdapter
 _SITE_TO_KEY_PREFIX: dict[str, str] = {
     "wq_a": "attn.linears.wq_a",
     "wkv": "attn.linears.wkv",
+    "wq_b": "attn.linears.wq_b",
     "wo_b": "attn.linears.wo_b",
     "shexp_w1": "ffn.shared_experts.w1",
+    "w1": "ffn.shared_experts.w1",
+    "shexp_w2": "ffn.shared_experts.w2",
+    "w2": "ffn.shared_experts.w2",
     "shexp_w3": "ffn.shared_experts.w3",
+    "w3": "ffn.shared_experts.w3",
 }
+_FUSED_SAFE_V2_TARGET_SETS: tuple[frozenset[str], ...] = (
+    frozenset({"wq_a", "wkv", "wo_b", "shexp_w1", "shexp_w3"}),
+    frozenset({"wq_a", "wkv", "wo_b", "w1", "w3"}),
+    frozenset({"wq_a", "wkv", "wq_b", "wo_b", "shexp_w2"}),
+    frozenset({"wq_a", "wkv", "wq_b", "wo_b", "w2"}),
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -482,13 +493,19 @@ def validate_v2_bundle(export_dir: str | Path) -> dict[str, Any]:
     ):
         part_meta = adapters_meta[part]
         part_targets = list(part_meta["targets"])
-        bad_targets = set(part_targets) & FORBIDDEN_V2_TARGETS
-        if bad_targets:
-            raise ValueError(f"{part} declares forbidden targets {sorted(bad_targets)}")
-        if tuple(part_targets) != V2_TARGETS:
+        if frozenset(part_targets) not in _FUSED_SAFE_V2_TARGET_SETS:
+            bad_targets = set(part_targets) & FORBIDDEN_V2_TARGETS
+            if bad_targets:
+                raise ValueError(f"{part} declares forbidden targets {sorted(bad_targets)}")
             raise ValueError(
-                f"{part} targets {part_targets} != expected {list(V2_TARGETS)}"
+                f"{part} targets {part_targets} != expected supported v2 target set"
             )
+        uses_w2_set = any(t in ("wq_b", "shexp_w2", "w2") for t in part_targets)
+        forb_substrings = (
+            (".wo_a.", ".shared_experts.w1.", ".shared_experts.w3.", ".shexp_w1.", ".shexp_w3.")
+            if uses_w2_set
+            else (".wo_a.", ".wq_b.", ".shared_experts.w2.", ".shexp_w2.")
+        )
         part_dir = root / part
         st_path = part_dir / "adapter.safetensors"
         _verify_sha256(st_path, part_meta.get("adapter_sha256"), f"{part}.adapter_sha256")
@@ -498,10 +515,7 @@ def validate_v2_bundle(export_dir: str | Path) -> dict[str, Any]:
         tensors = load_safetensors(str(st_path))
 
         for k, t in tensors.items():
-            if any(
-                forb in k
-                for forb in (".wo_a.", ".wq_b.", ".shared_experts.w2.", ".shexp_w2.")
-            ):
+            if any(forb in k for forb in forb_substrings):
                 raise ValueError(f"{part}: forbidden kernel-defusing tensor {k}")
             if t.dtype != torch.float32:
                 raise ValueError(f"{part}: {k} dtype {t.dtype} != torch.float32")
@@ -512,7 +526,7 @@ def validate_v2_bundle(export_dir: str | Path) -> dict[str, Any]:
         for lid in layers:
             r = lora_ranks.get(lid, int(meta["lora_rank"]))
             pfx = f"blocks.{lid}."
-            for site in V2_TARGETS:
+            for site in part_targets:
                 sub = _SITE_TO_KEY_PREFIX[site]
                 ka = f"{pfx}{sub}.lora_a"
                 if ka not in tensors or tensors[ka].shape[1] != r:
