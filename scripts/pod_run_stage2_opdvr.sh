@@ -102,6 +102,8 @@ done
   --max-train-passes 2 \
   --t2-prob 1.0 \
   --lam-kl "${LAM_KL}" \
+  --lam-stop 0.10 \
+  --stop-ce-mask-below 250 \
   --lam-rld 0.03 \
   --rld-floor 0.05 \
   --rld-ceiling 0.55 \

@@ -102,6 +102,8 @@ done
   --depth-curriculum "0:2=0.5,3=0.5" \
   --deep-sup-weights 0.25,0.75 \
   --lam-kl "${LAM_KL}" \
+  --lam-stop 0.10 \
+  --stop-ce-mask-below 250 \
   --lam-rld 0.03 \
   --rld-floor 0.05 \
   --rld-ceiling 0.55 \
