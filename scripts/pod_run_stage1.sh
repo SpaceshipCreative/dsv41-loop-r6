@@ -91,38 +91,43 @@ for fn in ["config.json", "model.safetensors.index.json", "tokenizer.json", "tok
         print("skip optional:", fn, e)
 PYEOF
 
-# 5. Convert Stage-0 mined JSONLs -> rows.jsonl + rows.npz + LCBv6 decontamination receipt
-MINED_ARGS=()
-for f in /workspace/mined_stage0/*.jsonl; do
-  base="$(basename "$f")"
-  if [[ "$base" == "retention_anchors.jsonl" ]]; then
-    continue
+# 5. Convert Stage-0 mined JSONLs -> rows.jsonl + rows.npz + LCBv6 decontamination receipt (idempotent)
+if [[ ! -f /workspace/loopdata/rows.clean.decontam.json ]]; then
+  rm -rf /workspace/loopdata
+  MINED_ARGS=()
+  for f in /workspace/mined_stage0/*.jsonl; do
+    base="$(basename "$f")"
+    if [[ "$base" == "retention_anchors.jsonl" ]]; then
+      continue
+    fi
+    if [[ -s "$f" ]]; then
+      MINED_ARGS+=(--mined "$f")
+    fi
+  done
+  RET_ARGS=()
+  if [[ -s /workspace/mined_stage0/retention_anchors.jsonl ]]; then
+    RET_ARGS+=(--ret /workspace/mined_stage0/retention_anchors.jsonl)
   fi
-  if [[ -s "$f" ]]; then
-    MINED_ARGS+=(--mined "$f")
-  fi
-done
-RET_ARGS=()
-if [[ -s /workspace/mined_stage0/retention_anchors.jsonl ]]; then
-  RET_ARGS+=(--ret /workspace/mined_stage0/retention_anchors.jsonl)
+
+  "${PY}" /workspace/mlx-stq-trainer/tools/convert_mined_to_loop_rows.py \
+    --tokenizer /workspace/dsv41_mxfp4/tokenizer.json \
+    "${MINED_ARGS[@]}" \
+    "${RET_ARGS[@]}" \
+    --out /workspace/loopdata \
+    --max-tokens "${MAX_TOKENS}" \
+    --redi-ratio 0.25 \
+    --seed 42
+
+  "${PY}" /workspace/mlx-stq-trainer/tools/loop_decontam.py \
+    --tokenizer /workspace/dsv41_mxfp4/tokenizer.json \
+    --rows /workspace/loopdata/rows.jsonl \
+    --keys /workspace/loopdata/keys.txt \
+    --lcb /workspace/problems_lcb60_plus.jsonl \
+    --out-rows /workspace/loopdata/rows.clean.jsonl \
+    --out-keys /workspace/loopdata/keys.clean.txt
+else
+  echo "=== Reusing existing verified /workspace/loopdata/rows.clean.jsonl ==="
 fi
-
-"${PY}" /workspace/mlx-stq-trainer/tools/convert_mined_to_loop_rows.py \
-  --tokenizer /workspace/dsv41_mxfp4/tokenizer.json \
-  "${MINED_ARGS[@]}" \
-  "${RET_ARGS[@]}" \
-  --out /workspace/loopdata \
-  --max-tokens "${MAX_TOKENS}" \
-  --redi-ratio 0.25 \
-  --seed 42
-
-"${PY}" /workspace/mlx-stq-trainer/tools/loop_decontam.py \
-  --tokenizer /workspace/dsv41_mxfp4/tokenizer.json \
-  --rows /workspace/loopdata/rows.jsonl \
-  --keys /workspace/loopdata/keys.txt \
-  --lcb /workspace/problems_lcb60_plus.jsonl \
-  --out-rows /workspace/loopdata/rows.clean.jsonl \
-  --out-keys /workspace/loopdata/keys.clean.txt
 
 # 6. Produce official MXFP4 boundary-20 entries (layers 0..19, KLD=0.000, deleting L0..19 shards as we go!)
 "${PY}" /workspace/mlx-stq-trainer/tools/produce_mxfp4_boundary20.py \
