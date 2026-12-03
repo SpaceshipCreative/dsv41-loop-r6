@@ -73,7 +73,11 @@ if [[ ! -x /workspace/.venv/bin/python ]]; then
 fi
 PY="/workspace/.venv/bin/python"
 "${PY}" -m pip install --upgrade pip -q
-"${PY}" -m pip install -q "mlx[cuda12]" huggingface_hub hf_transfer tokenizers safetensors numpy pyarrow
+"${PY}" -m pip install -q "mlx[cuda12]" "nvidia-cuda-runtime-cu12>=12.9,<13" huggingface_hub hf_transfer tokenizers safetensors numpy pyarrow
+INC_DIR="/workspace/.venv/lib/python3.11/site-packages/nvidia/cuda_runtime/include"
+if [[ -d "${INC_DIR}" && -d /usr/local/cuda/include ]]; then
+  cp -f "${INC_DIR}"/cuda_fp8* "${INC_DIR}"/cuda_fp4* "${INC_DIR}"/cuda_bf16* "${INC_DIR}"/cuda_fp16* /usr/local/cuda/include/ 2>/dev/null || true
+fi
 export HF_HUB_ENABLE_HF_TRANSFER=1
 
 # 4. Download tokenizer + config for row building
