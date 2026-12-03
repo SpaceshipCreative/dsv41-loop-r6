@@ -437,6 +437,7 @@ def build_rltt_dataset(
     *,
     rollouts_jsonl: str | Path,
     t1_baseline_jsonl: str | Path | None,
+    luffy_jsonl: str | Path | None = None,
     output_dir: str | Path,
     tokenizer_server: str,
     tokenizer_model: str,
@@ -456,14 +457,21 @@ def build_rltt_dataset(
         return {"total_rollouts": len(rollouts), "packed": 0}
 
     t1_map: dict[str, float] = {}
-    luffy_rows: list[dict[str, Any]] = []
+    luffy_by_qid: dict[str, dict[str, Any]] = {}
     if t1_baseline_jsonl and Path(t1_baseline_jsonl).is_file():
         for rec in load_jsonl(t1_baseline_jsonl):
             qid = str(rec.get("question_id") or rec.get("id") or "")
             if qid and rec.get("p_pass_t1") is not None:
                 t1_map[qid] = float(rec["p_pass_t1"])
-            if rec.get("completion") and rec.get("pass_count", 0) > 0:
-                luffy_rows.append(rec)
+            if qid and rec.get("completion") and rec.get("pass_count", 0) > 0:
+                luffy_by_qid[qid] = rec
+    # Prefer certified mini order-stats shortest winners when supplied
+    if luffy_jsonl and Path(luffy_jsonl).is_file():
+        for rec in load_jsonl(luffy_jsonl):
+            qid = str(rec.get("question_id") or rec.get("id") or "")
+            if qid and rec.get("completion"):
+                luffy_by_qid[qid] = rec
+    luffy_rows = list(luffy_by_qid.values())
 
     # Group rollouts by question_id and compute group-centered Dr.GRPO counterfactual advantage
     by_qid: dict[str, list[dict[str, Any]]] = {}
@@ -679,6 +687,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--output-dir", type=Path, default=None)
     p.add_argument("--output-jsonl", type=Path, default=None)
     p.add_argument("--t1-baseline-jsonl", type=Path, default=None)
+    p.add_argument("--luffy-jsonl", type=Path, default=None, help="Optional mini order-stats LUFFY shortest-winner JSONL.")
     p.add_argument("--student-server", type=str, default="http://127.0.0.1:8888/v1")
     p.add_argument("--student-model", type=str, default="deepseek-v4.1-flash")
     p.add_argument("--teacher-server", type=str, default="http://127.0.0.1:8888/v1")
@@ -734,6 +743,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         stats = build_rltt_dataset(
             rollouts_jsonl=args.input_jsonl,
             t1_baseline_jsonl=args.t1_baseline_jsonl,
+            luffy_jsonl=args.luffy_jsonl,
             output_dir=args.output_dir,
             tokenizer_server=args.teacher_server,
             tokenizer_model=args.teacher_model,
