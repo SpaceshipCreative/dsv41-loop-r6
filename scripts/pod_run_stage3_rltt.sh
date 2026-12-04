@@ -13,13 +13,15 @@ set -euo pipefail
 
 export PYTHONPATH=/workspace/mlx-stq-trainer/src
 TRAINER_BRANCH="${TRAINER_BRANCH:-r6-53m}"
+TRAINER_COMMIT="${TRAINER_COMMIT:?set TRAINER_COMMIT to the mlx-stq-trainer commit that carries the pre-spend fixes}"
+EVAL_BENCH_JSONL="${EVAL_BENCH_JSONL:-/workspace/held_out_eval.bench.jsonl}"
 
 PACK_DIR="${PACK_DIR:-/workspace/dsv41_mxfp4}"
 DATA_DIR="${DATA_DIR:-/workspace/rltt_data}"
 B20_DIR="${B20_DIR:-/workspace/b20_rltt_entries}"
 VAL_ROWS_JSONL="${VAL_ROWS_JSONL:-}"
 VAL_B20_DIR="${VAL_B20_DIR:-/workspace/b20_mxfp4_entries}"
-VAL_ROWS="${VAL_ROWS:-16}"
+VAL_ROWS="${VAL_ROWS:-32}"
 ALLOW_ROLLOUT_VAL="${ALLOW_ROLLOUT_VAL:-0}"
 RET_ROWS_JSONL="${RET_ROWS_JSONL:-}"
 RET_B20_DIR="${RET_B20_DIR:-/workspace/b20_mxfp4_entries}"
@@ -30,7 +32,7 @@ INIT_USE_EMA="${INIT_USE_EMA:-0}"
 OUT_DIR="${OUT_DIR:-/workspace/runs/r6_v2_coda2_rltt_sapo}"
 STEPS="${STEPS:-85}"
 ROWS_PER_STEP="${ROWS_PER_STEP:-4}"
-PASS_TOKENS="${PASS_TOKENS:-6144}"
+PASS_TOKENS="${PASS_TOKENS:-8192}"
 MAX_TRAIN_PASSES="${MAX_TRAIN_PASSES:-2}"
 DEPTH_CURRICULUM="${DEPTH_CURRICULUM:-0:2=1.0}"
 RECOMPUTE_OLD_LOGP="${RECOMPUTE_OLD_LOGP:-1}"
@@ -53,12 +55,19 @@ if [ -z "${RET_ROWS_JSONL}" ] && [ "${ALLOW_NO_RET}" != "1" ]; then
   echo "ERROR: RET_ROWS_JSONL must point to retention anchors JSONL (set ALLOW_NO_RET=1 to disable retention)." >&2
   exit 1
 fi
+if [ ! -s "${EVAL_BENCH_JSONL}" ]; then
+  echo "ERROR: EVAL_BENCH_JSONL not found or empty: ${EVAL_BENCH_JSONL}" >&2
+  exit 1
+fi
 
 # 0. Fresh-pod bootstrap (repos + venv + mlx[cuda12]) if not already present
 mkdir -p /workspace
 if [ ! -d /workspace/mlx-stq-trainer ]; then
   git clone --branch "${TRAINER_BRANCH}" --single-branch https://github.com/SpaceshipCreative/mlx-stq-trainer.git /workspace/mlx-stq-trainer
+else
+  git -C /workspace/mlx-stq-trainer fetch origin "${TRAINER_BRANCH}"
 fi
+git -C /workspace/mlx-stq-trainer checkout --detach "${TRAINER_COMMIT}"
 if [ ! -d /workspace/dsv41-loop-r6 ]; then
   git clone --branch main --single-branch https://github.com/SpaceshipCreative/dsv41-loop-r6.git /workspace/dsv41-loop-r6
 fi
@@ -71,7 +80,7 @@ PY=/workspace/.venv/bin/python
 export HF_HUB_ENABLE_HF_TRANSFER=1
 
 cat > /workspace/JOB.json << EOF
-{"job": "r6-v2-coda2-rltt-sapo", "started_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)", "out_dir": "${OUT_DIR}", "steps": ${STEPS}}
+{"job": "r6-v2-coda2-rltt-sapo", "started_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)", "out_dir": "${OUT_DIR}", "steps": ${STEPS}, "trainer_commit": "$(git -C /workspace/mlx-stq-trainer rev-parse HEAD)", "dsv41_loop_r6_commit": "$(git -C /workspace/dsv41-loop-r6 rev-parse HEAD)"}
 EOF
 
 if [ ! -f /usr/local/cuda/include/cuda_fp4.h ]; then
@@ -103,6 +112,7 @@ if [ ! -f "${DATA_DIR}/rows_rltt.clean.decontam.json" ]; then
     --tokenizer "${PACK_DIR}/tokenizer.json" \
     --rows "${DATA_DIR}/rows_rltt.jsonl" \
     --lcb /workspace/problems_lcb60_plus.jsonl \
+    --bench-jsonl "${EVAL_BENCH_JSONL}" \
     --out-rows "${ROWS_CLEAN}"
 fi
 
@@ -138,7 +148,7 @@ if [ -n "${VAL_ROWS_JSONL}" ]; then
   fi
 fi
 ROWS_ARGS+=(--rows "${ROWS_CLEAN}")
-if [ -n "${RET_ROWS_JSONL}" ]; then
+if [ -n "${RET_ROWS_JSONL}" ] && [ "${RET_ROWS_JSONL}" != "${VAL_ROWS_JSONL}" ]; then  # the same file is loaded once
   if [ ! -f "${RET_ROWS_JSONL}" ]; then
     echo "ERROR: RET_ROWS_JSONL not found: ${RET_ROWS_JSONL}" >&2
     exit 1
