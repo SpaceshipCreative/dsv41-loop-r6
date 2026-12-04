@@ -26,9 +26,11 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import random
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Sequence
@@ -63,18 +65,42 @@ def _server_root(server: str) -> str:
     return s[:-3] if s.endswith("/v1") else s
 
 
-def _post_json(url: str, payload: dict[str, Any], api_key: str, timeout: float = 300.0) -> dict[str, Any]:
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+def _post_json(
+    url: str,
+    payload: dict[str, Any],
+    api_key: str,
+    timeout: float = 300.0,
+    max_retries: int = 6,
+) -> dict[str, Any]:
+    body_bytes = json.dumps(payload).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": "dsv41-loop/1.0",
+    }
+    retryable = {408, 429, 500, 502, 503, 504}
+    for attempt in range(max(1, int(max_retries))):
+        req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code not in retryable or attempt + 1 >= max_retries:
+                raise
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            if retry_after is not None:
+                try:
+                    delay = max(1.0, min(60.0, float(retry_after)))
+                except ValueError:
+                    delay = min(60.0, (2.0 ** attempt) + random.uniform(0.0, 1.0))
+            else:
+                delay = min(60.0, (2.0 ** attempt) + random.uniform(0.0, 1.0))
+            time.sleep(delay)
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            if attempt + 1 >= max_retries:
+                raise
+            time.sleep(min(60.0, (2.0 ** attempt) + random.uniform(0.0, 1.0)))
+    raise RuntimeError("unreachable")
 
 
 def parse_token_id_str(raw: str | int) -> int:
@@ -282,13 +308,14 @@ def sample_rollout_exact(
         "messages": [{"role": "user", "content": prompt}],
         "temperature": float(temperature),
         "top_p": float(top_p),
-        "top_k": int(top_k),
         "min_p": float(min_p),
         "repetition_penalty": float(repetition_penalty),
         "max_tokens": int(max_tokens),
         "return_token_ids": True,
         "return_tokens_as_token_ids": True,
     }
+    if int(top_k) >= 0:
+        payload["top_k"] = int(top_k)
     if capture_logprobs:
         payload["logprobs"] = True
         payload["top_logprobs"] = 1
@@ -1155,7 +1182,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--keep-only-verified", action="store_true")
     p.add_argument("--no-capture-logprobs", action="store_true")
     p.add_argument("--resume", action="store_true")
-    p.add_argument("--api-key", type=str, default=os.environ.get("OPENAI_API_KEY", "EMPTY"))
+    p.add_argument(
+        "--api-key",
+        type=str,
+        default=os.environ.get("FIREWORKS_API_KEY") or os.environ.get("OPENAI_API_KEY") or "EMPTY",
+    )
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args(argv)
 
