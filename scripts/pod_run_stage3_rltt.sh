@@ -42,6 +42,9 @@ LUFFY_BETA="${LUFFY_BETA:-0.1}"
 DR_GRPO_NORM_LEN="${DR_GRPO_NORM_LEN:-4096}"
 RLOO_KAPPA="${RLOO_KAPPA:-1.5}"
 LAM_KL="${LAM_KL:-0.02}"
+KL_WINDOW="${KL_WINDOW:-256}"
+KL_STRIDE="${KL_STRIDE:-64}"
+GUARD_EOS="${GUARD_EOS:-1}"
 LR="${LR:-1e-4}"
 LORA_LR="${LORA_LR:-1.5e-5}"
 PIN_LAYERS="${EXL3_QMM_PIN_LAYERS:-24-35}"
@@ -179,6 +182,11 @@ if [ "${FAST_SPEC_BATCH}" = "1" ]; then
   SPEED_EXTRA+=(--fast-spec-batch)
 fi
 
+GUARD_EOS_EXTRA=()
+if [ "${GUARD_EOS}" = "1" ]; then
+  GUARD_EOS_EXTRA+=(--guard-eos)
+fi
+
 "${PY}" /workspace/mlx-stq-trainer/tools/loop_sft_train.py \
   --pack "${PACK_DIR}" \
   --entries "${ENTRIES_ARG}" \
@@ -204,8 +212,11 @@ fi
   --max-train-passes "${MAX_TRAIN_PASSES}" \
   --depth-curriculum "${DEPTH_CURRICULUM}" \
   --lam-kl "${LAM_KL}" \
+  --kl-window "${KL_WINDOW}" \
+  --kl-stride "${KL_STRIDE}" \
   --lam-stop 0.10 \
   --stop-ce-mask-below 250 \
+  "${GUARD_EOS_EXTRA[@]}" \
   --lam-rld 0.03 \
   --rld-floor 0.05 \
   --rld-ceiling 0.55 \

@@ -43,8 +43,14 @@ MAX_TRAIN_PASSES="${MAX_TRAIN_PASSES:-3}"
 DEPTH_CURRICULUM="${DEPTH_CURRICULUM:-0:2=1.0}"
 DEEP_SUP_WEIGHTS="${DEEP_SUP_WEIGHTS:-}"
 DIFF_CE_GAMMA="${DIFF_CE_GAMMA:-0}"
-KL_WINDOW="${KL_WINDOW:-8192}"
+KL_WINDOW="${KL_WINDOW:-256}"
+KL_STRIDE="${KL_STRIDE:-64}"
 STOP_CE_MASK_BELOW="${STOP_CE_MASK_BELOW:-250}"
+GUARD_EOS="${GUARD_EOS:-1}"
+ANCHOR_DROPOUT="${ANCHOR_DROPOUT:-0.25}"
+USE_FAMO="${USE_FAMO:-0}"
+WARMUP_FRAC="${WARMUP_FRAC:-0.05}"
+MIN_LR_RATIO="${MIN_LR_RATIO:-0.1}"
 EMA_WARMUP="${EMA_WARMUP:-1}"
 HF_REPO="${HF_REPO:-deepseek-ai/DeepSeek-V4.1-Flash-1017}"
 
@@ -231,6 +237,14 @@ EMA_WARMUP_ARGS=()
 if [[ "${EMA_WARMUP}" = "1" ]]; then
   EMA_WARMUP_ARGS=(--ema-warmup)
 fi
+FAMO_ARGS=()
+if [[ "${USE_FAMO}" = "1" ]]; then
+  FAMO_ARGS=(--famo)
+fi
+GUARD_EOS_ARGS=()
+if [[ "${GUARD_EOS}" = "1" ]]; then
+  GUARD_EOS_ARGS=(--guard-eos)
+fi
 TIME_ARGS=()
 if [[ "${TIME_STEPS}" != "0" ]]; then
   TIME_ARGS=(--time-steps "${TIME_STEPS}")
@@ -246,7 +260,7 @@ PYTHONPATH=/workspace/mlx-stq-trainer/src "${PY}" /workspace/mlx-stq-trainer/too
   --seed "${SEED}" \
   --stage sft \
   --optimizer lora_muon \
-  --famo \
+  "${FAMO_ARGS[@]}" \
   --gora-probe-steps 4 \
   --steps "${STEPS}" \
   --rows-per-step "${ROWS_PER_STEP}" \
@@ -256,19 +270,21 @@ PYTHONPATH=/workspace/mlx-stq-trainer/src "${PY}" /workspace/mlx-stq-trainer/too
   --depth-curriculum "${DEPTH_CURRICULUM}" \
   --phase-a-steps "${PHASE_A_STEPS}" \
   --phase-a-gate-lr-mult "${PHASE_A_GATE_LR_MULT}" \
+  --anchor-dropout "${ANCHOR_DROPOUT}" \
   --freeze-coda-layers "${FREEZE_CODA_LAYERS}" \
   --deep-sup-weights "${DEEP_SUP_WEIGHTS}" \
   --diff-ce-gamma "${DIFF_CE_GAMMA}" \
   --lam-redi 0.15 \
   --lam-rld 0.05 --rld-floor 0.05 --rld-ceiling 0.55 \
-  --lam-kl 0.15 --sel-kl-high-ent-mult 0.1 --kl-window "${KL_WINDOW}" \
-  --lam-stop 0.10 --stop-ce-mask-below "${STOP_CE_MASK_BELOW}" \
+  --lam-kl 0.15 --sel-kl-high-ent-mult 0.1 --kl-window "${KL_WINDOW}" --kl-stride "${KL_STRIDE}" \
+  --lam-stop 0.10 --stop-ce-mask-below "${STOP_CE_MASK_BELOW}" "${GUARD_EOS_ARGS[@]}" \
   --lam-router-div 0.02 \
   --lam-halt 0.05 \
   --s0-jitter-prob 0.25 --s0-jitter-std 0.015 \
   --ema-decay 0.985 \
   "${EMA_WARMUP_ARGS[@]}" \
   --lr 3e-4 --gate-lr-mult "${GATE_LR_MULT}" --lora-lr 3e-5 --lora-b-lr-mult 10.0 --router-lr 1e-3 --gate-clip 0.5 \
+  --warmup-frac "${WARMUP_FRAC}" --min-lr-ratio "${MIN_LR_RATIO}" \
   --ckpt-every "${CKPT_EVERY}" \
   --val-every "${VAL_EVERY}" \
   --val-rows "${VAL_ROWS}" \
