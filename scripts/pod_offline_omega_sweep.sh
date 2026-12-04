@@ -47,7 +47,8 @@ val_rows = int("${VAL_ROWS}")
 allow_train_pool = "${ALLOW_TRAIN_POOL_SWEEP}" == "1"
 
 recs = [json.loads(l) for l in rows_path.read_text().splitlines() if l.strip()]
-sup = [r for r in recs if r.get("kind", "sup") == "sup"]
+# Exclude ret rows and redi_only (failed-trace penalty) rows from positive NLL evaluation
+sup = [r for r in recs if r.get("kind", "sup") == "sup" and not bool(r.get("redi_only", False))]
 
 if eval_rows_env:
     # Dedicated held-out evaluation file: all rows are excluded from training
