@@ -208,5 +208,9 @@ PYTHONPATH=/workspace/mlx-stq-trainer/src "${PY}" /workspace/mlx-stq-trainer/too
   --out "${EXPORT_DIR}" \
   --ema
 
-PYTHONPATH=/workspace/dsv41-loop-r6 "${PY}" -m r6_loop.export_v2 --validate "${EXPORT_DIR}"
+if "${PY}" -c "import torch" 2>/dev/null; then
+  PYTHONPATH=/workspace/dsv41-loop-r6 "${PY}" -m r6_loop.export_v2 --validate "${EXPORT_DIR}"
+else
+  echo "[stage1] skipping torch-based r6_loop.export_v2 --validate (torch not installed; loop_export_sushi.py already validated via X.check())"
+fi
 echo "=== ROUND 1 COMPLETE: ${EXPORT_DIR} ==="
