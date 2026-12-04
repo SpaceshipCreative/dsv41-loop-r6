@@ -415,6 +415,7 @@ def run_eval_arm(
                     "think_tokens": int(think_end_rel) if think_end_rel is not None else 0,
                     "wall_s": round(wall_s, 3),
                     "tok_per_s": round(len(c_ids) / max(wall_s, 1e-6), 2),
+                    "text": samp["text"],
                 }
                 if want_lp and samp["old_logp"]:
                     row["prompt_token_ids"] = p_ids
