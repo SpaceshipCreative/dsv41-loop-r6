@@ -1377,3 +1377,284 @@ def test_audit_fixes_exact_tokens_teacher_span_rloo_verify_and_bootstrap(
     assert s_out["paired_bootstrap_95ci"]["t3_over_t2"]["ci_lo"] > 0.0
     assert s_out["paired_bootstrap_95ci"]["raw_over_ema_t3"]["ci_lo"] > 0.0
     assert len(s_out["worst_state_gain_rows"]) == 4
+
+
+def test_phase1_review_fixes_math_luffy_rltt_sandbox_and_w2_roundtrip(tmp_path: Path, monkeypatch):
+    """Regression suite covering all Phase 1 fixes from both independent code reviews."""
+    import io
+    import urllib.request
+    import numpy as np
+
+    repo_root = Path(__file__).resolve().parent.parent
+    sys.path.insert(0, str(repo_root / "scripts"))
+    import mine_luffy_order_stats as luffy_miner  # noqa: E402
+    import mine_spark_dataset as miner  # noqa: E402
+    import score_opdvr_spark as scorer  # noqa: E402
+    import summarize_loop_eval as summarizer  # noqa: E402
+
+    # 1. Math verifier unpacks (ok, reason) tuple: wrong answer 0 vs 42 MUST return False!
+    ok_wrong, why_wrong = scorer._verify_rollout({"expected_answer": "42"}, "The answer is \\boxed{0}.")
+    assert ok_wrong is False and "mismatch" in why_wrong
+    ok_right, why_right = scorer._verify_rollout({"expected_answer": "42"}, "Therefore \\boxed{42}.")
+    assert ok_right is True and why_right in ("exact_match", "numeric_match")
+
+    # 2. Miner default temperature is 1.0 and sandboxed Python verification succeeds
+    parsed = miner.build_arg_parser().parse_args(
+        ["--input-jsonl", "in.jsonl", "--output-jsonl", "out.jsonl", "--model", "deepseek-v4.1-flash"]
+    )
+    assert parsed.temperature == 1.0
+    ok_py, st_py = miner.run_python_tests("def f(x):\n    return x + 1\n", "assert f(41) == 42\n", timeout=3.0)
+    assert ok_py is True and st_py == "ok"
+
+    # 3. sample_rollout_exact pins sampler params & propagates rollout_passes; LUFFY miner uses exact IDs
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+    call_idx = {"n": 0}
+    seen_payloads: list[dict] = []
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 30.0):
+        body = json.loads(req.data.decode("utf-8"))
+        seen_payloads.append(body)
+        if req.full_url.endswith("/chat/completions"):
+            call_idx["n"] += 1
+            # 1st call: length-truncated (must be ignored by LUFFY miner); 2nd: longer pass; 3rd: shorter pass
+            if call_idx["n"] == 1:
+                c_tids = [10, 11, 12, 13]
+                resp = {
+                    "prompt_token_ids": [0, 100, 128821],
+                    "choices": [{
+                        "message": {"content": "\\boxed{42}", "reasoning": "cut"},
+                        "finish_reason": "length",
+                        "token_ids": c_tids,
+                    }],
+                }
+            elif call_idx["n"] == 2:
+                c_tids = [20, 21, 22, 23, 24, 128822, 42, 1]
+                resp = {
+                    "prompt_token_ids": [0, 100, 128821],
+                    "choices": [{
+                        "message": {"content": "\\boxed{42}", "reasoning": "long reasoning"},
+                        "finish_reason": "stop",
+                        "token_ids": c_tids,
+                    }],
+                }
+            else:
+                c_tids = [30, 128822, 42, 1]
+                resp = {
+                    "prompt_token_ids": [0, 100, 128821],
+                    "choices": [{
+                        "message": {"content": "\\boxed{42}", "reasoning": "short"},
+                        "finish_reason": "stop",
+                        "token_ids": c_tids,
+                    }],
+                }
+            return _FakeResp(json.dumps(resp).encode("utf-8"))
+        if req.full_url.endswith("/completions"):
+            ids_in = body["prompt"]
+            k = int(body["logprobs"])
+            # 75% realized-in-top-K (legitimate high-entropy T=1.0 rollout): must pass 0.50 floor
+            top_list: list = [None]
+            for pos in range(1, len(ids_in)):
+                tid = ids_in[pos] if (pos % 4 != 0) else 88888
+                entry = {f"token_id:{tid}": -0.1}
+                for j in range(1, k):
+                    entry[f"token_id:{700 + j}"] = -0.3 * j
+                top_list.append(entry)
+            return _FakeResp(
+                json.dumps({"choices": [{"prompt_token_ids": ids_in, "logprobs": {"top_logprobs": top_list}}]}).encode()
+            )
+        raise AssertionError(f"unexpected URL {req.full_url}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    luffy_in = tmp_path / "luffy_in.jsonl"
+    luffy_in.write_text(json.dumps({"question_id": "m1", "prompt": "6*7?", "expected_answer": "42", "p_pass_t1": 0.25}) + "\n")
+    luffy_out = tmp_path / "luffy_out.jsonl"
+    l_stats = luffy_miner.mine_order_stats_luffy(
+        input_jsonl=luffy_in,
+        output_jsonl=luffy_out,
+        server="http://127.0.0.1:8888/v1",
+        model="m",
+        m_target=2,
+        n_max=3,
+        wave_size=3,
+        workers=1,
+        rollout_passes=2,
+        rollout_ckpt="step-150",
+        rollout_weights="raw",
+    )
+    assert l_stats["kept"] == 1
+    assert seen_payloads[0]["temperature"] == 1.0
+    assert seen_payloads[0]["top_p"] == 1.0
+    assert seen_payloads[0]["top_k"] == -1
+    assert seen_payloads[0]["min_p"] == 0.0
+    assert seen_payloads[0]["repetition_penalty"] == 1.0
+    mined_luffy = miner.load_jsonl(luffy_out)
+    assert len(mined_luffy) == 1
+    assert mined_luffy[0]["completion_token_ids"] == [30, 128822, 42, 1]
+    assert mined_luffy[0]["rollout_passes"] == 2
+    assert mined_luffy[0]["min_tokens"] == 4
+
+    # 4. Teacher stage allows valid 75% hit-rate high-entropy rollouts and drops length-truncated rollouts
+    t_in = tmp_path / "t_rollouts.jsonl"
+    p_ids = [0, 100, 128821]
+    c_ids = [10, 11, 12, 13, 14, 15, 16, 17, 128822, 42, 1]
+    t_in.write_text(
+        "\n".join([
+            json.dumps({
+                "question_id": "ok1", "rollout_idx": 0, "prompt": "p", "completion": "c",
+                "prompt_token_ids": p_ids, "completion_token_ids": c_ids, "finish_reason": "stop",
+            }),
+            json.dumps({
+                "question_id": "cut1", "rollout_idx": 0, "prompt": "p", "completion": "c",
+                "prompt_token_ids": p_ids, "completion_token_ids": c_ids, "finish_reason": "length",
+            }),
+        ]) + "\n"
+    )
+    t_stats = scorer.run_teacher_stage(
+        rollouts_jsonl=t_in, output_dir=tmp_path / "t_hi_ent",
+        teacher_server="http://127.0.0.1:8888/v1", teacher_model="m", top_k=32, workers=1,
+    )
+    assert t_stats["scored"] == 1 and t_stats["dropped_truncated"] == 1 and t_stats["errors"] == 0
+
+    # 5. RLTT: fails on missing T=1 baseline; accepts multi-file baselines; rejects text-only LUFFY;
+    #    preserves rollout_passes; --keep-truncated slices old_logp cleanly instead of crashing
+    b_hard = tmp_path / "base_hard.jsonl"
+    b_zero = tmp_path / "base_zero.jsonl"
+    b_hard.write_text(json.dumps({"question_id": "q_miss_luffy", "p_pass_t1": 0.25, "completion": "text_only", "passed": 1}) + "\n")
+    b_zero.write_text(json.dumps({"question_id": "q_zero", "p_pass_t1": 0.0}) + "\n")
+
+    rl_missing = tmp_path / "rl_missing_t1.jsonl"
+    rl_missing.write_text(
+        json.dumps({
+            "question_id": "no_baseline", "rollout_idx": 0, "prompt": "p", "completion": "c",
+            "prompt_token_ids": p_ids, "completion_token_ids": c_ids, "old_logp": [-0.3] * len(c_ids),
+            "finish_reason": "stop", "verified_pass": True, "verify_status": "ok", "rollout_passes": 2,
+        }) + "\n"
+    )
+    with pytest.raises(ValueError, match="missing T=1 baseline"):
+        scorer.build_rltt_dataset(
+            rollouts_jsonl=rl_missing, t1_baseline_jsonl=[b_hard, b_zero],
+            output_dir=tmp_path / "rl_fail1", tokenizer_server="http://127.0.0.1:8888/v1", tokenizer_model="m",
+        )
+
+    bad_luffy = tmp_path / "bad_luffy.jsonl"
+    bad_luffy.write_text(json.dumps({"question_id": "q_zero", "prompt": "p", "completion": "text_only_no_ids"}) + "\n")
+    rl_ok = tmp_path / "rl_ok.jsonl"
+    rl_ok.write_text(
+        "\n".join([
+            json.dumps({
+                "question_id": "q_zero", "rollout_idx": 0, "prompt": "p", "completion": "c",
+                "prompt_token_ids": p_ids, "completion_token_ids": c_ids, "old_logp": [-0.4] * len(c_ids),
+                "finish_reason": "stop", "verified_pass": False, "verify_status": "wrong",
+                "rollout_passes": 2, "rollout_ckpt": "step-150", "rollout_weights": "raw",
+            }),
+            json.dumps({
+                "question_id": "q_zero", "rollout_idx": 1, "prompt": "p", "completion": "c",
+                "prompt_token_ids": p_ids, "completion_token_ids": c_ids, "old_logp": [-0.2] * len(c_ids),
+                "finish_reason": "stop", "verified_pass": True, "verify_status": "ok",
+                "rollout_passes": 2, "rollout_ckpt": "step-150", "rollout_weights": "raw",
+            }),
+        ]) + "\n"
+    )
+    with pytest.raises(ValueError, match="missing exact prompt_token_ids"):
+        scorer.build_rltt_dataset(
+            rollouts_jsonl=rl_ok, t1_baseline_jsonl=[b_hard, b_zero], luffy_jsonl=bad_luffy,
+            output_dir=tmp_path / "rl_fail2", tokenizer_server="http://127.0.0.1:8888/v1", tokenizer_model="m",
+        )
+
+    # Multi-file baseline + --keep-truncated (max_seq_len=12 slices 14-tok row -> n=9 and slices old_logp[:9])
+    rl_keep_stats = scorer.build_rltt_dataset(
+        rollouts_jsonl=rl_ok, t1_baseline_jsonl=[b_hard, b_zero],
+        output_dir=tmp_path / "rl_keep", tokenizer_server="http://127.0.0.1:8888/v1", tokenizer_model="m",
+        max_seq_len=12, drop_truncated=False,
+    )
+    assert rl_keep_stats["packed"] == 2 and rl_keep_stats["luffy_added"] == 0
+    packed_keep = miner.load_jsonl(tmp_path / "rl_keep" / "rows_rltt.jsonl")
+    assert all(r["rollout_passes"] == 2 and r["rollout_weights"] == "raw" for r in packed_keep)
+    shard_keep = np.load(tmp_path / "rl_keep" / "rltt_shard_0000.npz")
+    assert shard_keep["r0_old_logp"].shape == (9,)
+
+    # 6. summarize_loop_eval picks weights at target_depth (T=2 favors raw even when T=3 favors ema)
+    ev2 = tmp_path / "ev_t2"
+    ev2.mkdir()
+    arms2 = {
+        "T2_gates0": [0.45, 0.46, 0.44, 0.45],
+        "T2_anc": [0.43, 0.44, 0.42, 0.43],
+        "T2_w0.00": [0.40, 0.41, 0.39, 0.40],
+        "raw_T2_w0.00": [0.38, 0.39, 0.37, 0.38],  # Raw better at T=2
+        "T3_w0.00": [0.39, 0.40, 0.38, 0.39],
+        "raw_T3_w0.00": [0.41, 0.42, 0.40, 0.41],  # EMA better at T=3
+    }
+    (ev2 / "summary.json").write_text(json.dumps({"arms": {k: {} for k in arms2}}))
+    for name, vals in arms2.items():
+        (ev2 / f"{name}.jsonl").write_text(
+            "\n".join(json.dumps({"id": f"i{j}", "nll": v, "n": 50}) for j, v in enumerate(vals)) + "\n"
+        )
+    res_t2 = summarizer.summarize_eval_dir(ev2, target_depth=2)
+    res_t3 = summarizer.summarize_eval_dir(ev2, target_depth=3)
+    assert res_t2["recommended_weights"] == "raw" and res_t2["recommended_weights_significant"] is True
+    assert res_t3["recommended_weights"] == "ema" and res_t3["recommended_weights_significant"] is True
+
+    # 7. R6Config + export_v2_bundle + load_v2_bundle round-trip on campaign w2/wq_b + GoRA + frozen coda layout
+    w2_cfg = R6Config(
+        preset="53m",
+        num_layers=8,
+        core_start=4,
+        core_end=6,
+        coda_end=7,  # L7 frozen (mirrors L38..39 frozen in r6_v2_coda2)
+        passes=3,
+        hidden=32,
+        hc_mult=2,
+        num_heads=4,
+        num_routed_experts=8,
+        top_k_experts=2,
+        wq_a_out=16,
+        wq_b_out=32,
+        wkv_out=16,
+        wo_b_in=16,
+        shexp_inter=24,
+        entry_rank=8,
+        lora_rank=4,
+        lora_ranks={4: 4, 5: 8, 6: 8},
+        targets=("wq_a", "wkv", "wq_b", "wo_b", "w2"),
+        bora_blocks=2,
+        pass_split_b=True,
+        use_router_bias=True,
+        use_router_lora=True,
+        router_lora_rank=4,
+        router_pass_split_b=True,
+        loop_mlp_dim=8,
+        use_q_temp=True,
+        use_layerscale_p=True,
+        use_iter_adaln=True,
+        use_tau_lora_scale=True,
+        use_mhc_deltas=True,
+        mhc_mix_dim=8,
+        indexer_layers=(4,),
+        indexer_lora_rank=4,
+        indexer_weights_out=8,
+    )
+    w2_adapter = R6LoopAdapter(w2_cfg)
+    w2_dir = tmp_path / "export_w2"
+    export_v2_bundle(w2_adapter, w2_dir)
+    reloaded = load_v2_bundle(w2_dir)
+    assert reloaded.cfg.targets == ("wq_a", "wkv", "wq_b", "wo_b", "w2")
+    assert reloaded.cfg.coda_layers == [6]
+    assert reloaded.cfg.shexp_inter == 24
+    assert reloaded.cfg.wq_b_out == 32
+    assert reloaded.cfg.lora_ranks == {4: 4, 5: 8, 6: 8}
+
+    # 8. Stage 2 & 3 shell runners pass --model-dir & --keys to produce_mxfp4_boundary20.py and default Stage 3 to T=2
+    s2_txt = (repo_root / "scripts" / "pod_run_stage2_opdvr.sh").read_text(encoding="utf-8")
+    s3_txt = (repo_root / "scripts" / "pod_run_stage3_rltt.sh").read_text(encoding="utf-8")
+    for txt in (s2_txt, s3_txt):
+        assert "--model-dir" in txt and "--keys" in txt
+        assert "VAL_ROWS_JSONL" in txt and "RET_ROWS_JSONL" in txt
+    assert 'MAX_TRAIN_PASSES="${MAX_TRAIN_PASSES:-2}"' in s3_txt
+    assert 'DEPTH_CURRICULUM="${DEPTH_CURRICULUM:-0:2=1.0}"' in s3_txt

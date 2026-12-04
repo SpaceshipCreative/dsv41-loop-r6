@@ -1138,13 +1138,27 @@ class _SyntheticDecoderLayer(nn.Module):
         sh_gate = self.shexp_w1(x_fn)
         sh_up = self.shexp_w3(x_fn)
         if use_lora and adapter is not None:
-            sh_gate = sh_gate + adapter.loras["shexp_w1"](
-                x_fn, pass_idx=pass_idx, scale=lora_scale, out_dtype=sh_gate.dtype
-            )
-            sh_up = sh_up + adapter.loras["shexp_w3"](
-                x_fn, pass_idx=pass_idx, scale=lora_scale, out_dtype=sh_up.dtype
-            )
-        shared_out = self.shexp_w2(F.silu(sh_gate) * sh_up)
+            for k1 in ("shexp_w1", "w1"):
+                if k1 in adapter.loras:
+                    sh_gate = sh_gate + adapter.loras[k1](
+                        x_fn, pass_idx=pass_idx, scale=lora_scale, out_dtype=sh_gate.dtype
+                    )
+                    break
+            for k3 in ("shexp_w3", "w3"):
+                if k3 in adapter.loras:
+                    sh_up = sh_up + adapter.loras[k3](
+                        x_fn, pass_idx=pass_idx, scale=lora_scale, out_dtype=sh_up.dtype
+                    )
+                    break
+        sh_act = F.silu(sh_gate) * sh_up
+        shared_out = self.shexp_w2(sh_act)
+        if use_lora and adapter is not None:
+            for k2 in ("shexp_w2", "w2"):
+                if k2 in adapter.loras:
+                    shared_out = shared_out + adapter.loras[k2](
+                        sh_act, pass_idx=pass_idx, scale=lora_scale, out_dtype=shared_out.dtype
+                    )
+                    break
         moe_out, router_logits = self._routed_moe(
             x_fn, adapter=adapter, pass_idx=pass_idx, active=active, zero=zero
         )

@@ -30,9 +30,8 @@ if str(_SCRIPT_DIR) not in sys.path:
 from mine_spark_dataset import (  # noqa: E402
     _extract_prompt_text,
     load_jsonl,
-    sample_completions_openai,
 )
-from score_opdvr_spark import _verify_rollout  # noqa: E402
+from score_opdvr_spark import _verify_rollout, sample_rollout_exact  # noqa: E402
 
 
 def mine_order_stats_luffy(
@@ -45,15 +44,25 @@ def mine_order_stats_luffy(
     n_max: int = 12,
     wave_size: int = 4,
     workers: int = 2,
-    temperature: float = 0.7,
-    max_tokens: int = 8192,
+    temperature: float = 1.0,
+    max_tokens: int = 3072,
     effort: str = "high",
+    rollout_passes: int = 2,
+    rollout_ckpt: str | None = None,
+    rollout_weights: str | None = None,
     timeout: float = 5.0,
+    request_timeout: float = 900.0,
     max_prompts: int = 80,
     resume: bool = False,
     api_key: str = "EMPTY",
     dry_run: bool = False,
 ) -> dict[str, Any]:
+    """Mine exact-token shortest-winner LUFFY demos via ``sample_rollout_exact`` (split n=1, T=1.0, pinned sampler).
+
+    Preserves exact ``prompt_token_ids`` and ``completion_token_ids`` (including ``</think>`` and EOS),
+    excludes length-truncated traces (``finish_reason == 'length'``), and picks the shortest verified pass
+    by token length.
+    """
     prompts = load_jsonl(input_jsonl)
     if max_prompts > 0:
         prompts = prompts[: int(max_prompts)]
@@ -82,47 +91,69 @@ def mine_order_stats_luffy(
         def _work(item: tuple[int, str, dict[str, Any]]) -> None:
             _, qid, rec = item
             prompt_text = _extract_prompt_text(rec)
-            valid_passes: list[str] = []
+            valid_passes: list[dict[str, Any]] = []
             attempts = 0
             try:
                 while len(valid_passes) < int(m_target) and attempts < int(n_max):
                     batch_k = min(int(wave_size), int(n_max) - attempts)
-                    comps = sample_completions_openai(
-                        server=server,
-                        model=model,
-                        prompt=prompt_text,
-                        k=batch_k,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
-                        effort=effort,
-                        api_key=api_key,
-                    )
-                    attempts += len(comps)
-                    for comp in comps:
-                        ok, _ = _verify_rollout(rec, comp, timeout=timeout)
-                        if ok and comp.strip():
-                            valid_passes.append(comp)
-                    if not comps:
-                        break
+                    for _ in range(batch_k):
+                        if len(valid_passes) >= int(m_target) or attempts >= int(n_max):
+                            break
+                        sample = sample_rollout_exact(
+                            server=server,
+                            model=model,
+                            prompt=prompt_text,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                            effort=effort,
+                            rollout_passes=rollout_passes,
+                            rollout_ckpt=rollout_ckpt,
+                            rollout_weights=rollout_weights,
+                            capture_logprobs=False,
+                            api_key=api_key,
+                            request_timeout=request_timeout,
+                        )
+                        attempts += 1
+                        if sample.get("finish_reason") == "length":
+                            continue
+                        p_ids = sample.get("prompt_token_ids")
+                        c_ids = sample.get("completion_token_ids")
+                        if not (isinstance(p_ids, list) and p_ids and isinstance(c_ids, list) and c_ids):
+                            continue
+                        ok, _ = _verify_rollout(rec, sample["text"], timeout=timeout)
+                        if ok and sample["text"].strip():
+                            valid_passes.append(sample)
 
                 row_out = None
                 if valid_passes:
-                    lens = [len(c) for c in valid_passes]
-                    best_idx = min(range(len(valid_passes)), key=lambda i: lens[i])
-                    best_comp = valid_passes[best_idx]
-                    med = float(statistics.median(lens))
+                    tok_lens = [len(s["completion_token_ids"]) for s in valid_passes]
+                    char_lens = [len(s["text"]) for s in valid_passes]
+                    best_idx = min(range(len(valid_passes)), key=lambda i: tok_lens[i])
+                    best = valid_passes[best_idx]
+                    med_toks = float(statistics.median(tok_lens))
+                    med_chars = float(statistics.median(char_lens))
                     row_out = {
                         "question_id": qid,
                         "prompt": prompt_text,
-                        "completion": best_comp,
+                        "completion": best["text"],
+                        "prompt_token_ids": best["prompt_token_ids"],
+                        "completion_token_ids": best["completion_token_ids"],
+                        "finish_reason": best["finish_reason"],
+                        "think_end_rel": best["think_end_rel"],
+                        "rollout_passes": int(best["rollout_passes"]),
+                        "rollout_ckpt": best["rollout_ckpt"],
+                        "rollout_weights": best["rollout_weights"],
+                        "effort": effort,
                         "pass_count": len(valid_passes),
                         "n_attempts": attempts,
                         "p_pass_t1": rec.get("p_pass_t1"),
                         "m_valid": len(valid_passes),
                         "expected_quantile": round(1.0 / (len(valid_passes) + 1), 4),
-                        "min_chars": lens[best_idx],
-                        "median_chars": round(med, 1),
-                        "compression_ratio": round(lens[best_idx] / max(med, 1.0), 4),
+                        "min_tokens": tok_lens[best_idx],
+                        "median_tokens": round(med_toks, 1),
+                        "min_chars": char_lens[best_idx],
+                        "median_chars": round(med_chars, 1),
+                        "compression_ratio": round(tok_lens[best_idx] / max(med_toks, 1.0), 4),
                         "source": "luffy_order_stats",
                     }
 
@@ -156,7 +187,7 @@ def mine_order_stats_luffy(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Mini order-stats (m=8, N_max=12) LUFFY shortest-winner miner.")
+    p = argparse.ArgumentParser(description="Mini order-stats (m=8, N_max=12) exact-token LUFFY shortest-winner miner.")
     p.add_argument("--input-jsonl", type=Path, required=True)
     p.add_argument("--output-jsonl", type=Path, required=True)
     p.add_argument("--server", type=str, default="http://100.112.77.98:8888/v1")
@@ -165,10 +196,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--n-max", type=int, default=12)
     p.add_argument("--wave-size", type=int, default=4)
     p.add_argument("--workers", type=int, default=2)
-    p.add_argument("--temperature", type=float, default=0.7)
-    p.add_argument("--max-tokens", type=int, default=8192)
+    p.add_argument("--temperature", type=float, default=1.0)
+    p.add_argument("--max-tokens", type=int, default=3072)
     p.add_argument("--effort", type=str, default="high")
+    p.add_argument("--rollout-passes", type=int, default=2)
+    p.add_argument("--rollout-ckpt", type=str, default=None)
+    p.add_argument("--rollout-weights", type=str, default=None)
     p.add_argument("--timeout", type=float, default=5.0)
+    p.add_argument("--request-timeout", type=float, default=900.0)
     p.add_argument("--max-prompts", type=int, default=80)
     p.add_argument("--resume", action="store_true")
     p.add_argument("--api-key", type=str, default=os.environ.get("OPENAI_API_KEY", "EMPTY"))
@@ -186,7 +221,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         temperature=args.temperature,
         max_tokens=args.max_tokens,
         effort=args.effort,
+        rollout_passes=args.rollout_passes,
+        rollout_ckpt=args.rollout_ckpt,
+        rollout_weights=args.rollout_weights,
         timeout=args.timeout,
+        request_timeout=args.request_timeout,
         max_prompts=args.max_prompts,
         resume=args.resume,
         api_key=args.api_key,

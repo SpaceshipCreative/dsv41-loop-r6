@@ -7,6 +7,12 @@ from dataclasses import dataclass, field
 V2_FORMAT = "sushi-dsv41-loop-v2"
 V2_ADAPTER_FORMAT = "sushi-dsv41-loop-v2-adapter"
 V2_TARGETS: tuple[str, ...] = ("wq_a", "wkv", "wo_b", "shexp_w1", "shexp_w3")
+FUSED_SAFE_V2_TARGET_SETS: tuple[frozenset[str], ...] = (
+    frozenset({"wq_a", "wkv", "wo_b", "shexp_w1", "shexp_w3"}),
+    frozenset({"wq_a", "wkv", "wo_b", "w1", "w3"}),
+    frozenset({"wq_a", "wkv", "wq_b", "wo_b", "shexp_w2"}),
+    frozenset({"wq_a", "wkv", "wq_b", "wo_b", "w2"}),
+)
 FORBIDDEN_V2_TARGETS: frozenset[str] = frozenset({"wo_a", "wq_b", "shexp_w2", "w2"})
 ENTRY_EPS: float = 1e-6
 SUPPORTED_PRESETS: tuple[str, ...] = ("53m", "41m", "12m")
@@ -40,7 +46,8 @@ class R6Config:
     # Layer layout
     num_layers: int = 40
     core_start: int = 24
-    core_end: int = 36  # exclusive -> core is L24..35, coda is L36..39
+    core_end: int = 36  # exclusive -> core is L24..35, coda is L36..coda_end-1
+    coda_end: int | None = None  # optional exclusive coda upper bound (e.g. 38 when L38..39 frozen)
     passes: int = 3  # trained passes -> entries p1..p{passes-1}
 
     # Model hidden & hyper-connection geometry (DeepSeek-V4.1 exact)
@@ -52,6 +59,7 @@ class R6Config:
 
     # Projection dimensions for the 5 kernel-safe LoRA targets
     wq_a_out: int = 1280
+    wq_b_out: int = 32768
     wkv_out: int = 512
     wo_b_in: int = 8192
     shexp_inter: int = 2304
@@ -124,11 +132,16 @@ class R6Config:
             raise ValueError(f"bora_blocks must be >= 1, got {self.bora_blocks}")
         if self.loop_mlp_dim < 0:
             raise ValueError(f"loop_mlp_dim must be >= 0, got {self.loop_mlp_dim}")
-        bad = set(self.targets) & FORBIDDEN_V2_TARGETS
-        if bad:
+        if self.coda_end is not None and not (self.core_end <= self.coda_end <= self.num_layers):
             raise ValueError(
-                f"v2 forbids kernel-defusing LoRA targets {sorted(bad)}"
+                f"coda_end={self.coda_end} must lie in [{self.core_end}, {self.num_layers}]"
             )
+        if frozenset(self.targets) not in FUSED_SAFE_V2_TARGET_SETS:
+            bad = set(self.targets) & FORBIDDEN_V2_TARGETS
+            if bad:
+                raise ValueError(
+                    f"v2 forbids kernel-defusing LoRA targets {sorted(bad)}"
+                )
         if self.bora_blocks > 1:
             for site in self.targets:
                 in_f, out_f = self.target_shapes(site)
@@ -154,7 +167,8 @@ class R6Config:
 
     @property
     def coda_layers(self) -> list[int]:
-        return list(range(self.core_end, self.num_layers))
+        end = self.num_layers if self.coda_end is None else int(self.coda_end)
+        return list(range(self.core_end, end))
 
     @property
     def adapted_layers(self) -> list[int]:
@@ -174,12 +188,16 @@ class R6Config:
         """Return ``(in_features, out_features)`` for a v2 LoRA target."""
         if site == "wq_a":
             return (self.hidden, self.wq_a_out)
+        if site == "wq_b":
+            return (self.wq_a_out, self.wq_b_out)
         if site == "wkv":
             return (self.hidden, self.wkv_out)
         if site == "wo_b":
             return (self.wo_b_in, self.hidden)
-        if site in ("shexp_w1", "shexp_w3"):
+        if site in ("shexp_w1", "w1", "shexp_w3", "w3"):
             return (self.hidden, self.shexp_inter)
+        if site in ("shexp_w2", "w2"):
+            return (self.shexp_inter, self.hidden)
         raise ValueError(f"unsupported v2 LoRA target {site!r}")
 
     @classmethod

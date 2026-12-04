@@ -21,6 +21,10 @@ import math
 import os
 import random
 import re
+try:
+    import resource
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    resource = None  # type: ignore[assignment]
 import shutil
 import sqlite3
 import subprocess
@@ -290,6 +294,43 @@ def _normalize_stdout(text: str) -> str:
     return "\n".join(line.rstrip() for line in text.replace("\r\n", "\n").strip().splitlines())
 
 
+def _make_sandbox_preexec(
+    timeout_s: float,
+    *,
+    mem_mb: int | None = 2048,
+    fsize_mb: int = 64,
+):
+    """Return a POSIX ``preexec_fn`` enforcing CPU, file-size, core-dump, and address-space caps."""
+    if resource is None:
+        return None
+    cpu_lim = max(2, int(math.ceil(float(timeout_s))) + 2)
+    fsize_bytes = int(fsize_mb) * 1024 * 1024
+    as_bytes = int(mem_mb) * 1024 * 1024 if mem_mb is not None else None
+
+    def _apply_limits() -> None:
+        def _clamp(res_id: int, soft_target: int) -> None:
+            try:
+                cur_soft, cur_hard = resource.getrlimit(res_id)
+                if cur_hard != resource.RLIM_INFINITY:
+                    soft = min(soft_target, cur_hard)
+                    hard = cur_hard
+                else:
+                    soft = soft_target
+                    hard = soft_target
+                resource.setrlimit(res_id, (soft, hard))
+            except (ValueError, OSError):
+                pass
+
+        _clamp(resource.RLIMIT_CPU, cpu_lim)
+        _clamp(resource.RLIMIT_FSIZE, fsize_bytes)
+        if hasattr(resource, "RLIMIT_CORE"):
+            _clamp(resource.RLIMIT_CORE, 0)
+        if as_bytes is not None and sys.platform.startswith("linux") and hasattr(resource, "RLIMIT_AS"):
+            _clamp(resource.RLIMIT_AS, as_bytes)
+
+    return _apply_limits
+
+
 def _run_stdin_stdout_cases(
     cmd: Sequence[str],
     cases: Sequence[dict[str, Any]],
@@ -297,9 +338,11 @@ def _run_stdin_stdout_cases(
     cwd: str,
     env: dict[str, str],
     timeout: float,
+    mem_mb: int | None = 2048,
 ) -> tuple[bool, str]:
     if not cases:
         return False, "no_test_cases"
+    preexec = _make_sandbox_preexec(timeout, mem_mb=mem_mb)
     for idx, case in enumerate(cases):
         inp = str(case.get("input", ""))
         exp = _normalize_stdout(str(case.get("output", "")))
@@ -312,6 +355,7 @@ def _run_stdin_stdout_cases(
                 capture_output=True,
                 text=True,
                 timeout=float(timeout),
+                preexec_fn=preexec,
             )
         except subprocess.TimeoutExpired:
             return False, f"timeout_case_{idx}"
@@ -349,6 +393,7 @@ def run_python_tests(
                     capture_output=True,
                     text=True,
                     timeout=float(timeout),
+                    preexec_fn=_make_sandbox_preexec(timeout, mem_mb=2048),
                 )
             except subprocess.TimeoutExpired:
                 return False, "timeout"
@@ -423,6 +468,7 @@ def run_cpp_tests(
                     capture_output=True,
                     text=True,
                     timeout=float(timeout),
+                    preexec_fn=_make_sandbox_preexec(timeout, mem_mb=2048),
                 )
             except subprocess.TimeoutExpired:
                 return False, "timeout"
@@ -487,6 +533,7 @@ def run_rust_tests(
                     capture_output=True,
                     text=True,
                     timeout=float(timeout),
+                    preexec_fn=_make_sandbox_preexec(timeout, mem_mb=2048),
                 )
             except subprocess.TimeoutExpired:
                 return False, "timeout"
@@ -550,6 +597,7 @@ def run_ts_tests(
                     capture_output=True,
                     text=True,
                     timeout=float(timeout),
+                    preexec_fn=_make_sandbox_preexec(timeout, mem_mb=None),
                 )
             except subprocess.TimeoutExpired:
                 return False, "timeout"
@@ -560,7 +608,7 @@ def run_ts_tests(
 
         if isinstance(tests, list):
             return _run_stdin_stdout_cases(
-                run_cmd, tests, cwd=tmpdir, env=env, timeout=timeout
+                run_cmd, tests, cwd=tmpdir, env=env, timeout=timeout, mem_mb=None
             )
     return False, "unsupported_tests_format"
 
@@ -1627,7 +1675,7 @@ def sample_completions_openai(
     messages: Sequence[dict[str, Any]] | None = None,
     tools: Sequence[dict[str, Any]] | None = None,
     k: int = 8,
-    temperature: float = 0.8,
+    temperature: float = 1.0,
     max_tokens: int = 8192,
     effort: str = "high",
     lang: str = "python",
@@ -2452,7 +2500,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--model", type=str, required=True)
     p.add_argument("--api-key", type=str, default=os.environ.get("OPENAI_API_KEY", "EMPTY"))
     p.add_argument("--k", type=int, default=8)
-    p.add_argument("--temperature", type=float, default=0.8)
+    p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--max-tokens", type=int, default=8192)
     p.add_argument("--effort", type=str, choices=EFFORT_CHOICES, default="high")
     p.add_argument(

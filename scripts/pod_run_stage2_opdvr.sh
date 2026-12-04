@@ -1,22 +1,27 @@
 #!/usr/bin/env bash
 # Turnkey RunPod Round 2 (OPDVR cross-loop distillation) runner for r6-v2-coda2.
-# Warm-starts from Round 1 (or Cycle 1) weights, mixes ~20% retention anchors
-# (when RET_ROWS_JSONL is provided), runs fast T=2-only OPDVR with Spark T=3
-# top-32 teacher logprobs (or MLX on-the-fly T=3 teacher if no shard .npz),
-# uses --ema-warmup, and exports + validates EMA and raw sushi-dsv41-loop-v2 bundles.
+# Bootstraps a fresh pod if needed, warm-starts from Round 1 weights, enforces gold held-out
+# validation (VAL_ROWS_JSONL passed first so rollouts are never used as val) and retention anchors
+# (RET_ROWS_JSONL, unless ALLOW_NO_RET=1), builds MXFP4 b20 cache with required --model-dir/--keys,
+# uses --ema-warmup, and exports EMA + raw sushi-dsv41-loop-v2 bundles.
 set -euo pipefail
 
 export PYTHONPATH=/workspace/mlx-stq-trainer/src
-PY=/workspace/.venv/bin/python
+TRAINER_BRANCH="${TRAINER_BRANCH:-r6-53m}"
 
 PACK_DIR="${PACK_DIR:-/workspace/dsv41_mxfp4}"
 DATA_DIR="${DATA_DIR:-/workspace/opdvr_data}"
 B20_DIR="${B20_DIR:-/workspace/b20_opdvr_entries}"
+VAL_ROWS_JSONL="${VAL_ROWS_JSONL:-}"
+VAL_B20_DIR="${VAL_B20_DIR:-/workspace/b20_mxfp4_entries}"
+VAL_ROWS="${VAL_ROWS:-16}"
+ALLOW_ROLLOUT_VAL="${ALLOW_ROLLOUT_VAL:-0}"
 RET_ROWS_JSONL="${RET_ROWS_JSONL:-}"
 RET_B20_DIR="${RET_B20_DIR:-/workspace/b20_mxfp4_entries}"
 RET_FRAC="${RET_FRAC:-0.20}"
+ALLOW_NO_RET="${ALLOW_NO_RET:-0}"
 INIT_CKPT="${INIT_CKPT:?INIT_CKPT must point to previous ckpt/step-XXXXXX or loop dir}"
-INIT_USE_EMA="${INIT_USE_EMA:-1}"
+INIT_USE_EMA="${INIT_USE_EMA:-0}"
 OUT_DIR="${OUT_DIR:-/workspace/runs/r6_v2_coda2_opdvr_c1}"
 STEPS="${STEPS:-85}"
 ROWS_PER_STEP="${ROWS_PER_STEP:-6}"
@@ -27,6 +32,32 @@ KL_TOPK="${KL_TOPK:-32}"
 LR="${LR:-1.5e-4}"
 LORA_LR="${LORA_LR:-2e-5}"
 PIN_LAYERS="${EXL3_QMM_PIN_LAYERS:-24-36}"
+FAST_SPEC_BATCH="${FAST_SPEC_BATCH:-0}"
+
+if [ -z "${VAL_ROWS_JSONL}" ] && [ "${ALLOW_ROLLOUT_VAL}" != "1" ]; then
+  echo "ERROR: VAL_ROWS_JSONL must point to a gold held-out validation JSONL (set ALLOW_ROLLOUT_VAL=1 to override)." >&2
+  exit 1
+fi
+if [ -z "${RET_ROWS_JSONL}" ] && [ "${ALLOW_NO_RET}" != "1" ]; then
+  echo "ERROR: RET_ROWS_JSONL must point to retention anchors JSONL (set ALLOW_NO_RET=1 to disable retention)." >&2
+  exit 1
+fi
+
+# 0. Fresh-pod bootstrap (repos + venv + mlx[cuda12]) if not already present
+mkdir -p /workspace
+if [ ! -d /workspace/mlx-stq-trainer ]; then
+  git clone --branch "${TRAINER_BRANCH}" --single-branch https://github.com/SpaceshipCreative/mlx-stq-trainer.git /workspace/mlx-stq-trainer
+fi
+if [ ! -d /workspace/dsv41-loop-r6 ]; then
+  git clone --branch main --single-branch https://github.com/SpaceshipCreative/dsv41-loop-r6.git /workspace/dsv41-loop-r6
+fi
+if [ ! -x /workspace/.venv/bin/python ]; then
+  python3 -m venv /workspace/.venv
+  /workspace/.venv/bin/python -m pip install --upgrade pip -q
+  /workspace/.venv/bin/python -m pip install -q "mlx[cuda12]" "nvidia-cuda-runtime-cu12>=12.9,<13" huggingface_hub hf_transfer tokenizers safetensors numpy pyarrow
+fi
+PY=/workspace/.venv/bin/python
+export HF_HUB_ENABLE_HF_TRANSFER=1
 
 cat > /workspace/JOB.json << EOF
 {"job": "r6-v2-coda2-opdvr", "started_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)", "out_dir": "${OUT_DIR}", "steps": ${STEPS}}
@@ -70,7 +101,9 @@ fi
 # 4. Build official KLD=0.000 MXFP4 boundary-20 entries for fresh rollouts (if not present)
 if [ ! -d "${B20_DIR}" ] || [ -z "$(ls -A "${B20_DIR}" 2>/dev/null || true)" ]; then
   EXL3_QUERY_CHUNK=128 "${PY}" /workspace/mlx-stq-trainer/tools/produce_mxfp4_boundary20.py \
+    --model-dir "${PACK_DIR}" \
     --rows-npz "${DATA_DIR}/rows_opdvr.npz" \
+    --keys "${DATA_DIR}/keys.txt" \
     --out "${B20_DIR}" \
     --cleanup-prefix-shards
 fi
@@ -83,14 +116,30 @@ export EXL3_QUERY_CHUNK="${EXL3_QUERY_CHUNK:-128}"
 export EXL3_TOKEN_CHUNK="${EXL3_TOKEN_CHUNK:-4096}"
 export EXL3_EXPERT_CHUNK="${EXL3_EXPERT_CHUNK:-32}"
 export EXL3_HEAD_CHUNK="${EXL3_HEAD_CHUNK:-256}"
+export EXL3_HEAD_ASYNC="${EXL3_HEAD_ASYNC:-0}"
 export EXL3_KEEP_ATTN_SIDE="${EXL3_KEEP_ATTN_SIDE:-0}"
 
 ENTRIES_ARG="${B20_DIR}"
-ROWS_ARGS=(--rows "${ROWS_CLEAN}")
-if [ -n "${RET_ROWS_JSONL}" ] && [ -f "${RET_ROWS_JSONL}" ]; then
+ROWS_ARGS=()
+if [ -n "${VAL_ROWS_JSONL}" ]; then
+  if [ ! -f "${VAL_ROWS_JSONL}" ]; then
+    echo "ERROR: VAL_ROWS_JSONL not found: ${VAL_ROWS_JSONL}" >&2
+    exit 1
+  fi
+  ROWS_ARGS+=(--rows "${VAL_ROWS_JSONL}")
+  if [ -d "${VAL_B20_DIR}" ] && [[ ",${ENTRIES_ARG}," != *",${VAL_B20_DIR},"* ]]; then
+    ENTRIES_ARG="${ENTRIES_ARG},${VAL_B20_DIR}"
+  fi
+fi
+ROWS_ARGS+=(--rows "${ROWS_CLEAN}")
+if [ -n "${RET_ROWS_JSONL}" ]; then
+  if [ ! -f "${RET_ROWS_JSONL}" ]; then
+    echo "ERROR: RET_ROWS_JSONL not found: ${RET_ROWS_JSONL}" >&2
+    exit 1
+  fi
   ROWS_ARGS+=(--rows "${RET_ROWS_JSONL}")
-  if [ -d "${RET_B20_DIR}" ] && [ "${RET_B20_DIR}" != "${B20_DIR}" ]; then
-    ENTRIES_ARG="${B20_DIR},${RET_B20_DIR}"
+  if [ -d "${RET_B20_DIR}" ] && [[ ",${ENTRIES_ARG}," != *",${RET_B20_DIR},"* ]]; then
+    ENTRIES_ARG="${ENTRIES_ARG},${RET_B20_DIR}"
   fi
 fi
 
@@ -104,6 +153,11 @@ if [ "${INIT_USE_EMA}" = "1" ]; then
   INIT_EXTRA+=(--init-ema)
 fi
 
+SPEED_EXTRA=()
+if [ "${FAST_SPEC_BATCH}" = "1" ]; then
+  SPEED_EXTRA+=(--fast-spec-batch)
+fi
+
 "${PY}" /workspace/mlx-stq-trainer/tools/loop_sft_train.py \
   --pack "${PACK_DIR}" \
   --entries "${ENTRIES_ARG}" \
@@ -112,6 +166,7 @@ fi
   --init-from "${INIT_CKPT}" \
   "${INIT_EXTRA[@]}" \
   "${NPZ_ARGS[@]}" \
+  "${SPEED_EXTRA[@]}" \
   --stage opdvr \
   --opdvr-lam "${OPDVR_LAM}" \
   --ret-frac "${RET_FRAC}" \
@@ -140,7 +195,7 @@ fi
   --gate-clip 0.5 \
   --ckpt-every "${STEPS}" \
   --val-every "${STEPS}" \
-  --val-rows 16 \
+  --val-rows "${VAL_ROWS}" \
   --independent-cursors \
   --no-power-check
 

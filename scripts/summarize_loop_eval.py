@@ -54,7 +54,9 @@ def _paired_deltas(
     return out
 
 
-def summarize_eval_dir(eval_dir: Path, meta_json: Path | None = None) -> dict[str, Any]:
+def summarize_eval_dir(
+    eval_dir: Path, meta_json: Path | None = None, *, target_depth: int = 2
+) -> dict[str, Any]:
     summary_path = eval_dir / "summary.json"
     if not summary_path.is_file():
         raise FileNotFoundError(f"missing {summary_path}")
@@ -195,16 +197,35 @@ def summarize_eval_dir(eval_dir: Path, meta_json: Path | None = None) -> dict[st
     t2_nll = table.get("T2_w0.00", {}).get("all_row_nll")
     best_nll = table.get(best_t2_arm or "", {}).get("all_row_nll")
 
-    # Recommend EMA vs raw when both are present
+    # Recommend EMA vs raw at the deployment target depth (default T=2) using the paired bootstrap CI
     recommended_weights = "ema"
-    if "raw_T3_w0.00" in table and "T3_w0.00" in table:
-        raw_t3 = table["raw_T3_w0.00"].get("all_row_nll")
-        ema_t3 = table["T3_w0.00"].get("all_row_nll")
-        if raw_t3 is not None and ema_t3 is not None and raw_t3 < ema_t3:
+    recommended_weights_significant = False
+    target_key = f"raw_over_ema_t{int(target_depth)}"
+    target_ci = paired_cis.get(target_key)
+    raw_arm_name = f"raw_T{int(target_depth)}_w0.00"
+    ema_arm_name = f"T{int(target_depth)}_w0.00"
+    if target_ci and target_ci.get("mean") is not None:
+        ci_lo = target_ci.get("ci_lo")
+        ci_hi = target_ci.get("ci_hi")
+        if ci_lo is not None and ci_lo > 0.0:
+            recommended_weights = "raw"
+            recommended_weights_significant = True
+        elif ci_hi is not None and ci_hi < 0.0:
+            recommended_weights = "ema"
+            recommended_weights_significant = True
+        elif float(target_ci["mean"]) > 0.0:
+            recommended_weights = "raw"
+    elif raw_arm_name in table and ema_arm_name in table:
+        raw_val = table[raw_arm_name].get("all_row_nll")
+        ema_val = table[ema_arm_name].get("all_row_nll")
+        if raw_val is not None and ema_val is not None and raw_val < ema_val:
             recommended_weights = "raw"
 
     return {
         "recommended_weights": recommended_weights,
+        "recommended_weights_target_depth": int(target_depth),
+        "recommended_weights_significant": recommended_weights_significant,
+        "recommended_weights_ci": target_ci,
         "best_t2_arm": best_t2_arm,
         "recommended_omega": best_omega,
         "loop_gain_t2_w0": round(g0_nll - t2_nll, 5) if (g0_nll is not None and t2_nll is not None) else None,
@@ -222,9 +243,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--eval-dir", type=Path, required=True)
     ap.add_argument("--meta-json", type=Path, default=None)
     ap.add_argument("--out-json", type=Path, default=None)
+    ap.add_argument("--target-depth", type=int, choices=(2, 3), default=2)
     args = ap.parse_args(argv)
 
-    result = summarize_eval_dir(args.eval_dir, args.meta_json)
+    result = summarize_eval_dir(args.eval_dir, args.meta_json, target_depth=args.target_depth)
     text = json.dumps(result, indent=2) + "\n"
     if args.out_json:
         args.out_json.write_text(text, encoding="utf-8")

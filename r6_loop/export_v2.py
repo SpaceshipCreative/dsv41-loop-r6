@@ -14,6 +14,7 @@ from safetensors.torch import save_file as save_safetensors
 
 from r6_loop.config import (
     FORBIDDEN_V2_TARGETS,
+    FUSED_SAFE_V2_TARGET_SETS,
     SUPPORTED_PRESETS,
     V2_ADAPTER_FORMAT,
     V2_FORMAT,
@@ -34,12 +35,7 @@ _SITE_TO_KEY_PREFIX: dict[str, str] = {
     "shexp_w3": "ffn.shared_experts.w3",
     "w3": "ffn.shared_experts.w3",
 }
-_FUSED_SAFE_V2_TARGET_SETS: tuple[frozenset[str], ...] = (
-    frozenset({"wq_a", "wkv", "wo_b", "shexp_w1", "shexp_w3"}),
-    frozenset({"wq_a", "wkv", "wo_b", "w1", "w3"}),
-    frozenset({"wq_a", "wkv", "wq_b", "wo_b", "shexp_w2"}),
-    frozenset({"wq_a", "wkv", "wq_b", "wo_b", "w2"}),
-)
+_FUSED_SAFE_V2_TARGET_SETS: tuple[frozenset[str], ...] = FUSED_SAFE_V2_TARGET_SETS
 
 
 def sha256_file(path: Path) -> str:
@@ -660,7 +656,8 @@ def load_v2_bundle(export_dir: str | Path) -> R6LoopAdapter:
 
     core_start, core_end = int(meta["core"][0]), int(meta["core"][1])
     coda_layers = [int(x) for x in meta["coda"]]
-    num_layers = max(coda_layers) + 1 if coda_layers else core_end
+    coda_end = max(coda_layers) + 1 if coda_layers else core_end
+    num_layers = max(int(meta.get("num_layers", 0)), coda_end)
 
     core_tensors = load_safetensors(str(root / "core" / "adapter.safetensors"))
     coda_tensors = load_safetensors(str(root / "coda" / "adapter.safetensors"))
@@ -672,11 +669,23 @@ def load_v2_bundle(export_dir: str | Path) -> R6LoopAdapter:
     b_suffix = ".p1.lora_b" if pass_split_b else ".lora_b"
     sample_lid = core_start
     wq_a_out = int(core_tensors[f"blocks.{sample_lid}.attn.linears.wq_a{b_suffix}"].shape[1])
+    wq_b_key = f"blocks.{sample_lid}.attn.linears.wq_b{b_suffix}"
+    wq_b_out = int(core_tensors[wq_b_key].shape[1]) if wq_b_key in core_tensors else int(meta.get("num_heads", 64)) * 512
     wkv_out = int(core_tensors[f"blocks.{sample_lid}.attn.linears.wkv{b_suffix}"].shape[1])
     wo_b_in = int(core_tensors[f"blocks.{sample_lid}.attn.linears.wo_b.lora_a"].shape[0])
-    shexp_inter = int(
-        core_tensors[f"blocks.{sample_lid}.ffn.shared_experts.w1{b_suffix}"].shape[1]
-    )
+    w1_key = f"blocks.{sample_lid}.ffn.shared_experts.w1{b_suffix}"
+    w3_key = f"blocks.{sample_lid}.ffn.shared_experts.w3{b_suffix}"
+    w2_a_key = f"blocks.{sample_lid}.ffn.shared_experts.w2.lora_a"
+    if w1_key in core_tensors:
+        shexp_inter = int(core_tensors[w1_key].shape[1])
+    elif w3_key in core_tensors:
+        shexp_inter = int(core_tensors[w3_key].shape[1])
+    elif w2_a_key in core_tensors:
+        shexp_inter = int(core_tensors[w2_a_key].shape[0])
+    else:
+        raise KeyError(
+            f"cannot infer shexp_inter: none of {w1_key}, {w3_key}, {w2_a_key} found in core/adapter.safetensors"
+        )
 
     core_meta = meta["adapters"]["core"]
     hc_mult = int(meta["hc_mult"])
@@ -685,12 +694,14 @@ def load_v2_bundle(export_dir: str | Path) -> R6LoopAdapter:
         num_layers=num_layers,
         core_start=core_start,
         core_end=core_end,
+        coda_end=coda_end,
         passes=int(meta["passes"]),
         hidden=int(meta["hidden"]),
         hc_mult=hc_mult,
         num_heads=int(meta.get("num_heads", 64)),
         num_routed_experts=int(meta.get("num_routed_experts", 384)),
         wq_a_out=wq_a_out,
+        wq_b_out=wq_b_out,
         wkv_out=wkv_out,
         wo_b_in=wo_b_in,
         shexp_inter=shexp_inter,

@@ -9,12 +9,18 @@
 set -euo pipefail
 
 PRESET="${PRESET:-53m}"
-STEPS="${STEPS:-800}"
-CKPT_EVERY="${CKPT_EVERY:-100}"
-VAL_EVERY="${VAL_EVERY:-100}"
+STEPS="${STEPS:-150}"
+CKPT_EVERY="${CKPT_EVERY:-50}"
+VAL_EVERY="${VAL_EVERY:-50}"
+VAL_ROWS="${VAL_ROWS:-16}"
 MAX_TOKENS="${MAX_TOKENS:-3072}"
-ROWS_PER_STEP="${ROWS_PER_STEP:-2}"
+ROWS_PER_STEP="${ROWS_PER_STEP:-4}"
 PASS_TOKENS="${PASS_TOKENS:-6144}"
+PHASE_A_STEPS="${PHASE_A_STEPS:-30}"
+FREEZE_CODA_LAYERS="${FREEZE_CODA_LAYERS:-38,39}"
+GATE_LR_MULT="${GATE_LR_MULT:-10.0}"
+DEPTH_CURRICULUM="${DEPTH_CURRICULUM:-0:2=0.5,3=0.5;80:2=0.25,3=0.75}"
+EMA_WARMUP="${EMA_WARMUP:-1}"
 HF_REPO="${HF_REPO:-deepseek-ai/DeepSeek-V4.1-Flash-1017}"
 
 # 1. Write /workspace/JOB.json immediately (watchdog safety)
@@ -166,6 +172,10 @@ if [[ -d "${OUT_DIR}/ckpt" ]]; then
 else
   rm -rf "${OUT_DIR}"
 fi
+EMA_WARMUP_ARGS=()
+if [[ "${EMA_WARMUP}" = "1" ]]; then
+  EMA_WARMUP_ARGS=(--ema-warmup)
+fi
 PYTHONPATH=/workspace/mlx-stq-trainer/src "${PY}" /workspace/mlx-stq-trainer/tools/loop_sft_train.py \
   --pack /workspace/dsv41_mxfp4 \
   --entries /workspace/b20_mxfp4_entries \
@@ -181,7 +191,9 @@ PYTHONPATH=/workspace/mlx-stq-trainer/src "${PY}" /workspace/mlx-stq-trainer/too
   --rows-per-step "${ROWS_PER_STEP}" \
   --pass-tokens "${PASS_TOKENS}" \
   --max-train-passes 3 \
-  --depth-curriculum r6 \
+  --depth-curriculum "${DEPTH_CURRICULUM}" \
+  --phase-a-steps "${PHASE_A_STEPS}" \
+  --freeze-coda-layers "${FREEZE_CODA_LAYERS}" \
   --deep-sup-weights 0.25,0.75 \
   --diff-ce-gamma 0.75 \
   --lam-redi 0.15 \
@@ -192,25 +204,31 @@ PYTHONPATH=/workspace/mlx-stq-trainer/src "${PY}" /workspace/mlx-stq-trainer/too
   --lam-halt 0.05 \
   --s0-jitter-prob 0.25 --s0-jitter-std 0.015 \
   --ema-decay 0.985 \
-  --lr 3e-4 --gate-lr-mult 3.0 --lora-lr 3e-5 --lora-b-lr-mult 10.0 --router-lr 1e-3 --gate-clip 0.5 \
+  "${EMA_WARMUP_ARGS[@]}" \
+  --lr 3e-4 --gate-lr-mult "${GATE_LR_MULT}" --lora-lr 3e-5 --lora-b-lr-mult 10.0 --router-lr 1e-3 --gate-clip 0.5 \
   --ckpt-every "${CKPT_EVERY}" \
   --val-every "${VAL_EVERY}" \
-  --val-rows 24 \
+  --val-rows "${VAL_ROWS}" \
   --independent-cursors \
   --no-power-check \
   2>&1 | tee -a "/workspace/runs/r6_${PRESET}_stage1_stdout.log"
 
-# 9. Export sushi-dsv41-loop-v2 bundle (EMA + raw) & validate
+# 9. Export sushi-dsv41-loop-v2 bundles (EMA + raw) & validate
 FINAL_CKPT="$(ls -1d "${OUT_DIR}"/ckpt/step-* | sort | tail -n1)"
-EXPORT_DIR="${OUT_DIR}/export_sushi_v2"
+EXPORT_EMA="${OUT_DIR}/export_sushi_v2_ema"
+EXPORT_RAW="${OUT_DIR}/export_sushi_v2_raw"
 PYTHONPATH=/workspace/mlx-stq-trainer/src "${PY}" /workspace/mlx-stq-trainer/tools/loop_export_sushi.py \
   "${FINAL_CKPT}" \
-  --out "${EXPORT_DIR}" \
+  --out "${EXPORT_EMA}" \
   --ema
+PYTHONPATH=/workspace/mlx-stq-trainer/src "${PY}" /workspace/mlx-stq-trainer/tools/loop_export_sushi.py \
+  "${FINAL_CKPT}" \
+  --out "${EXPORT_RAW}"
 
 if "${PY}" -c "import torch" 2>/dev/null; then
-  PYTHONPATH=/workspace/dsv41-loop-r6 "${PY}" -m r6_loop.export_v2 --validate "${EXPORT_DIR}"
+  PYTHONPATH=/workspace/dsv41-loop-r6 "${PY}" -m r6_loop.export_v2 --validate "${EXPORT_EMA}"
+  PYTHONPATH=/workspace/dsv41-loop-r6 "${PY}" -m r6_loop.export_v2 --validate "${EXPORT_RAW}"
 else
   echo "[stage1] skipping torch-based r6_loop.export_v2 --validate (torch not installed; loop_export_sushi.py already validated via X.check())"
 fi
-echo "=== ROUND 1 COMPLETE: ${EXPORT_DIR} ==="
+echo "=== ROUND 1 COMPLETE: ${EXPORT_EMA} & ${EXPORT_RAW} ==="
