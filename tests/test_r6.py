@@ -1658,3 +1658,72 @@ def test_phase1_review_fixes_math_luffy_rltt_sandbox_and_w2_roundtrip(tmp_path: 
         assert "VAL_ROWS_JSONL" in txt and "RET_ROWS_JSONL" in txt
     assert 'MAX_TRAIN_PASSES="${MAX_TRAIN_PASSES:-2}"' in s3_txt
     assert 'DEPTH_CURRICULUM="${DEPTH_CURRICULUM:-0:2=1.0}"' in s3_txt
+
+
+def test_phase3_eval_split_compare_and_spec_metrics(tmp_path: Path):
+    """Verify disjoint stratified split, paired bootstrap comparison, and Eagle3 metric delta parsing."""
+    repo_root = Path(__file__).resolve().parent.parent
+    sys.path.insert(0, str(repo_root / "scripts"))
+    import eval_phase3_serving as p3  # noqa: E402
+
+    # 1. Eagle3 speculative-decoding metric delta parsing
+    before = {
+        "vllm:spec_decode_num_drafts_total": 100.0,
+        "vllm:spec_decode_num_draft_tokens_total": 300.0,
+        "vllm:spec_decode_num_accepted_tokens_total": 180.0,
+        "vllm:generation_tokens_total": 500.0,
+    }
+    after = {
+        "vllm:spec_decode_num_drafts_total": 200.0,
+        "vllm:spec_decode_num_draft_tokens_total": 600.0,
+        "vllm:spec_decode_num_accepted_tokens_total": 390.0,
+        "vllm:generation_tokens_total": 810.0,
+    }
+    delta = p3.summarize_spec_metrics_delta(before, after)
+    assert abs(delta["acceptance_rate"] - 0.7) < 1e-6
+    assert abs(delta["mean_accepted_per_step"] - 3.1) < 1e-6
+
+    # 2. Disjoint stratified split across coding & math buckets
+    pool_c = tmp_path / "coding_unseen.jsonl"
+    base_c = tmp_path / "coding_t1.jsonl"
+    pool_rows = [{"question_id": f"c_{i}", "prompt": f"Solve problem {i}", "tests": "assert True"} for i in range(18)]
+    base_rows = [
+        {"question_id": f"c_{i}", "p_pass_t1": 0.0 if i < 6 else (0.5 if i < 12 else 1.0)}
+        for i in range(18)
+    ]
+    pool_c.write_text("\n".join(json.dumps(r) for r in pool_rows) + "\n")
+    base_c.write_text("\n".join(json.dumps(r) for r in base_rows) + "\n")
+
+    split_dir = tmp_path / "split"
+    rec = p3.run_split(prompt_pools=[pool_c], baseline_files=[base_c], out_dir=split_dir, eval_per_stratum=2, seed=42)
+    assert rec["held_out_eval"] == 6 and rec["rl_train"] == 12
+    ev_ids = {r["question_id"] for r in p3.load_jsonl(split_dir / "held_out_eval.jsonl")}
+    tr_ids = {r["question_id"] for r in p3.load_jsonl(split_dir / "rl_train_prompts.jsonl")}
+    assert not (ev_ids & tr_ids)
+
+    # 3. Paired prompt-level bootstrap comparison
+    cmp_dir = tmp_path / "cmp"
+    cmp_dir.mkdir()
+    (cmp_dir / "t1_high.jsonl").write_text(
+        "\n".join(
+            json.dumps({
+                "question_id": f"c_{i}", "sample_idx": 0, "domain": "coding", "t1_bucket": "hard1_3of4",
+                "verified_pass": i % 2 == 0, "finish_reason": "stop", "completion_tokens": 500, "wall_s": 5.0,
+            })
+            for i in range(6)
+        ) + "\n"
+    )
+    (cmp_dir / "t2_raw_high.jsonl").write_text(
+        "\n".join(
+            json.dumps({
+                "question_id": f"c_{i}", "sample_idx": 0, "domain": "coding", "t1_bucket": "hard1_3of4",
+                "verified_pass": True, "finish_reason": "stop", "completion_tokens": 450, "wall_s": 6.0,
+            })
+            for i in range(6)
+        ) + "\n"
+    )
+    cmp_res = p3.run_compare(eval_dir=cmp_dir, ref_arm="t1_high")
+    assert cmp_res["arms"]["t2_raw_high"]["pass_at_1"] == 1.0
+    assert cmp_res["arms"]["t1_high"]["pass_at_1"] == 0.5
+    assert cmp_res["paired_vs_ref"]["t2_raw_high_vs_t1_high"]["prompt_wins"] == 3
+    assert cmp_res["paired_vs_ref"]["t2_raw_high_vs_t1_high"]["pass_at_1_delta_ci"]["ci_lo"] > 0.0
