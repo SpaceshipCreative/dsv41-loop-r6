@@ -599,8 +599,9 @@ def run_teacher_stage(
                     shard_arrays[f"{skey}_topk_rel"] = rel
                 if hit_rate is not None:
                     hit_rates.append(hit_rate)
-                b20_arrays[key] = tok_ids[:-1].astype(np.int32)
-                keys_list.append(key)
+                if f"row_{key}" not in b20_arrays:  # produce_mxfp4_boundary20.py reads z[f"row_{key}"]
+                    b20_arrays[f"row_{key}"] = tok_ids[:-1].astype(np.int64)
+                    keys_list.append(key)
                 row_rec: dict[str, Any] = {
                     "id": f"{rec.get('question_id', skey)}_{rec.get('rollout_idx', 0)}",
                     "shard_key": skey,
@@ -688,8 +689,8 @@ def build_rltt_dataset(
     output_dir: str | Path,
     tokenizer_server: str,
     tokenizer_model: str,
-    max_seq_len: int = 4096,
-    length_bonus: float = 0.15,
+    max_seq_len: int = 8192,
+    length_bonus: float = 0.0,
     rloo_shrinkage_kappa: float = 1.5,
     default_rollout_passes: int = 2,
     drop_truncated: bool = True,
@@ -860,8 +861,9 @@ def build_rltt_dataset(
         think_end = (ls + comp_slice.index(THINK_END_ID)) if THINK_END_ID in comp_slice else None
         think_tokens = (think_end - ls) if think_end is not None else 0
 
-        b20_arrays[key] = tok_ids[:-1].astype(np.int32)
-        keys_list.append(key)
+        if f"row_{key}" not in b20_arrays:  # produce_mxfp4_boundary20.py reads z[f"row_{key}"]
+            b20_arrays[f"row_{key}"] = tok_ids[:-1].astype(np.int64)
+            keys_list.append(key)
         r_passes = int(rec.get("rollout_passes") or default_rollout_passes)
         row_out: dict[str, Any] = {
             "id": f"{rec.get('question_id', skey)}_{rec.get('rollout_idx', 0)}",
@@ -870,6 +872,7 @@ def build_rltt_dataset(
             "kind": "sup",
             "mode": "think" if think_end is not None else "direct",
             "source": str(rec.get("source", "rltt")),
+            "src_id": str(rec.get("question_id", "")),
             "input_ids": [int(x) for x in tok_ids.tolist()],
             "loss_start": int(ls),
             "think_end": think_end,
@@ -899,6 +902,114 @@ def build_rltt_dataset(
         "dropped_truncated": dropped_truncated,
         "dropped_unverifiable": dropped_unverifiable,
     }
+
+
+def build_sft_dataset(
+    *,
+    rollouts_jsonl: str | Path,
+    output_dir: str | Path,
+    max_seq_len: int = 8192,
+    per_prompt: int = 2,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Pack exact-token SFT rows from verified T=1 rollouts (the output of ``--stage rollout``).
+
+    A row is ``prompt_token_ids + completion_token_ids`` as the server sent and returned them, so the template, the
+    effort line, the whitespace around the think block and the EOS cannot differ from sampling, and a trace is never
+    rebuilt without its reasoning. Writes the layout ``convert_mined_to_loop_rows.py`` writes (``rows.jsonl``,
+    ``rows.npz`` with ``row_<id>`` arrays, ``keys.txt``, ``manifest.json``).
+
+    - ``p_pass_t1`` is the pass rate over the prompt's own verifiable samples in this file.
+    - A prompt whose samples all passed gives one retention row (``kind="ret"``: KL anchor, no CE).
+    - Any other prompt gives up to ``per_prompt`` passing samples as supervised rows, picked at random, never by
+      length: preferring short traces is how Round 1 learned to stop thinking early.
+    - A passing sample that hit the token cap, has no token ids or is longer than ``max_seq_len`` is dropped and counted.
+    """
+    by_qid: dict[str, list[dict[str, Any]]] = {}
+    for r in load_jsonl(rollouts_jsonl):
+        if r.get("verify_status") != "unverifiable":
+            by_qid.setdefault(str(r.get("question_id", "")), []).append(r)
+    rng = np.random.default_rng(int(seed))
+    stats = {"prompts": len(by_qid), "sup": 0, "ret": 0, "prompts_no_pass": 0, "dropped_truncated": 0,
+             "dropped_no_ids": 0, "dropped_long": 0}
+    rows: list[dict[str, Any]] = []
+    for qid in sorted(by_qid):
+        grp = by_qid[qid]
+        passes = [r for r in grp if r.get("verified_pass")]
+        if not passes:
+            stats["prompts_no_pass"] += 1
+            continue
+        kind = "ret" if len(grp) >= 2 and len(passes) == len(grp) else "sup"
+        usable = []
+        for r in passes:
+            p_ids, c_ids = r.get("prompt_token_ids"), r.get("completion_token_ids")
+            if r.get("finish_reason") == "length":
+                stats["dropped_truncated"] += 1
+            elif not (isinstance(p_ids, list) and p_ids and isinstance(c_ids, list) and c_ids):
+                stats["dropped_no_ids"] += 1
+            elif len(p_ids) + len(c_ids) > int(max_seq_len):
+                stats["dropped_long"] += 1
+            else:
+                usable.append(r)
+        take = 1 if kind == "ret" else max(1, int(per_prompt))
+        for j in rng.permutation(len(usable))[:take]:
+            r = usable[int(j)]
+            ls = len(r["prompt_token_ids"])
+            ids = [int(x) for x in r["prompt_token_ids"]] + [int(x) for x in r["completion_token_ids"]]
+            te = (ls + ids[ls:].index(THINK_END_ID)) if THINK_END_ID in ids[ls:] else None
+            rows.append({
+                "kind": kind,
+                "source": str(r.get("source") or "sft"),
+                "src_id": qid,
+                "p_pass_t1": len(passes) / len(grp),
+                "input_ids": ids,
+                "loss_start": ls,
+                "mode": "think" if te is not None else "direct",
+                "effort": r.get("effort"),
+                "think_tokens": (te - ls) if te is not None else 0,
+                "think_end": te,
+                "rollout_passes": int(r.get("rollout_passes") or 1),
+            })
+            stats[kind] += 1
+    if not stats["sup"]:
+        raise ValueError("no supervised rows: no prompt has both a usable pass and a failing sample (mine with --k 4)")
+
+    rows = [rows[int(i)] for i in rng.permutation(len(rows))]
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    npz: dict[str, np.ndarray] = {}
+    seen: dict[str, str] = {}
+    for i, r in enumerate(rows):
+        r["id"] = f"r6x_{i:06d}"
+        hx = np.asarray(r["input_ids"][:-1], "<i8").tobytes().hex()
+        r["key"] = seen.setdefault(hx, r["id"])
+        if r["key"] == r["id"]:
+            npz[f"row_{r['id']}"] = np.asarray(r["input_ids"][:-1], np.int64)
+    with (out / "rows.jsonl").open("w", encoding="utf-8") as fh:
+        for r in rows:
+            fh.write(json.dumps(r) + "\n")
+    np.savez(out / "rows.npz", **npz)
+    (out / "keys.txt").write_text("\n".join(k[4:] for k in npz) + "\n", encoding="utf-8")
+
+    lens = np.array([len(r["input_ids"]) - 1 for r in rows])
+    last_ids, last_n = np.unique([r["input_ids"][-1] for r in rows], return_counts=True)
+    summary = {
+        **stats,
+        "total_rows": len(rows),
+        "unique_entries": len(npz),
+        "think_rows": sum(r["mode"] == "think" for r in rows),
+        "tokens_total": int(lens.sum()),
+        "tokens_median": int(np.median(lens)),
+        "tokens_max": int(lens.max()),
+        "last_token_ids": {str(int(v)): int(c) for v, c in zip(last_ids, last_n)},  # one id (EOS) when rows are whole
+        "max_seq_len": int(max_seq_len),
+        "per_prompt": int(per_prompt),
+        "seed": int(seed),
+        "rollouts_sha256": hashlib.sha256(Path(rollouts_jsonl).read_bytes()).hexdigest(),
+        "rows_sha256": hashlib.sha256((out / "rows.jsonl").read_bytes()).hexdigest(),
+    }
+    (out / "manifest.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return summary
 
 
 def score_opdvr_shards(
@@ -1006,7 +1117,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         description="Spark Stage-1.5 OPDVR & Stage-2 RLTT+SAPO exact-token rollout/teacher scorer."
     )
-    p.add_argument("--stage", choices=("both", "rollout", "teacher", "rltt"), default="both")
+    p.add_argument("--stage", choices=("both", "rollout", "teacher", "rltt", "sft"), default="both")
     p.add_argument("--input-jsonl", type=Path, required=True)
     p.add_argument("--output-dir", type=Path, default=None)
     p.add_argument("--output-jsonl", type=Path, default=None)
@@ -1024,18 +1135,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--k", type=int, default=1)
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--top-k", type=int, default=32)
-    p.add_argument("--max-seq-len", type=int, default=4096)
-    p.add_argument("--length-bonus", type=float, default=0.15, help="Pass-gated length bonus in --stage rltt.")
+    p.add_argument("--max-seq-len", type=int, default=8192)
+    p.add_argument("--length-bonus", type=float, default=0.0, help="Pass-gated length bonus in --stage rltt.")
     p.add_argument("--rloo-shrinkage-kappa", type=float, default=1.5, help="RLOO shrinkage toward T=1 baseline.")
     p.add_argument("--rollout-passes", type=int, default=2, help="Loop depth used when generating rollouts.")
     p.add_argument("--rollout-ckpt", type=str, default=None, help="Checkpoint label used when generating rollouts.")
     p.add_argument("--rollout-weights", type=str, default=None, help="Weight variant (raw|ema) used for rollouts.")
     p.add_argument("--keep-truncated", action="store_true", help="Do not drop length-truncated rollouts.")
+    p.add_argument("--per-prompt", type=int, default=2, help="Supervised rows per prompt in --stage sft.")
+    p.add_argument("--seed", type=int, default=42, help="Row choice and order in --stage sft.")
     p.add_argument("--allow-missing-t1", action="store_true", help="Allow missing T=1 baseline (default: fail).")
     p.add_argument("--skip-teacher", action="store_true", help="Skip Spark echo teacher (use MLX on-the-fly T=3).")
     p.add_argument("--min-realized-hit-rate", type=float, default=0.50)
     p.add_argument("--temperature", type=float, default=1.0)
-    p.add_argument("--max-tokens", type=int, default=3072)
+    p.add_argument("--max-tokens", type=int, default=8192)
     p.add_argument("--request-timeout", type=float, default=900.0)
     p.add_argument("--effort", type=str, default="high")
     p.add_argument("--timeout", type=float, default=5.0)
@@ -1105,6 +1218,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             api_key=args.api_key,
             dry_run=args.dry_run,
         )
+    elif args.stage == "sft":
+        if args.output_dir is None:
+            raise SystemExit("--output-dir is required for --stage sft")
+        stats = build_sft_dataset(
+            rollouts_jsonl=args.input_jsonl,
+            output_dir=args.output_dir,
+            max_seq_len=args.max_seq_len,
+            per_prompt=args.per_prompt,
+            seed=args.seed,
+        )
     else:
         if args.output_dir is None:
             raise SystemExit("--output-dir is required for --stage both")
@@ -1119,9 +1242,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             temperature=args.temperature,
             max_tokens=args.max_tokens,
             effort=args.effort,
-            rollout_passes=args.rollout_passes,
-            rollout_ckpt=args.rollout_ckpt,
-            rollout_weights=args.rollout_weights,
             timeout=args.timeout,
             keep_only_verified=args.keep_only_verified,
             min_realized_hit_rate=args.min_realized_hit_rate,
