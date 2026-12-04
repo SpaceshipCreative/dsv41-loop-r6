@@ -67,6 +67,8 @@ def summarize_eval_dir(eval_dir: Path, meta_json: Path | None = None) -> dict[st
     per_arm: dict[str, dict[str, dict[str, Any]]] = {}
     for name in arm_names:
         arm_file = eval_dir / f"{name}.jsonl"
+        if not arm_file.is_file():
+            arm_file = eval_dir / f"results-{name}.jsonl"
         if arm_file.is_file():
             per_arm[name] = {str(r["id"]): r for r in _load_arm_rows(arm_file)}
 

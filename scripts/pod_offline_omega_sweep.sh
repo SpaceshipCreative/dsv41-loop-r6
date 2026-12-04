@@ -68,12 +68,11 @@ for idx, r in enumerate(picked):
     has_mask = r.get("loss_mask") is not None
     it = {
         "id": iid,
-        "task": "nll_mask" if has_mask else "nll",
+        "kind": "nll",
+        "task": str(r.get("source", "val")),
         "input_ids": r["input_ids"],
         "loss_start": int(r["loss_start"]),
     }
-    if has_mask:
-        it["loss_mask"] = r["loss_mask"]
     items.append(it)
     meta[iid] = {
         "source": r.get("source", "unknown"),
