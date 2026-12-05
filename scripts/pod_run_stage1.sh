@@ -28,15 +28,17 @@ CKPT_EVERY="${CKPT_EVERY:-50}"
 # One validation is five forward runs per held-out row (T=1, 2, 3 and two T=2 ablations), so by default it runs at
 # step 0 and at the end only; VAL_EVERY=50 restores Round 1's cadence. VAL_ROWS must be the same in the Stage 3 and
 # sweep scripts: it decides which prompts are held out.
-VAL_EVERY="${VAL_EVERY:-${STEPS}}"
+VAL_EVERY="${VAL_EVERY:-50}"
 VAL_ROWS="${VAL_ROWS:-32}"
 MAX_TOKENS="${MAX_TOKENS:-8192}"
 ROWS_PER_STEP="${ROWS_PER_STEP:-4}"
 PASS_TOKENS="${PASS_TOKENS:-8192}"
 PHASE_A_STEPS="${PHASE_A_STEPS:-30}"
-PHASE_A_GATE_LR_MULT="${PHASE_A_GATE_LR_MULT:-15.0}"
+PHASE_A_GATE_LR_MULT="${PHASE_A_GATE_LR_MULT:-60.0}"
 FREEZE_CODA_LAYERS="${FREEZE_CODA_LAYERS:-38,39}"
-GATE_LR_MULT="${GATE_LR_MULT:-10.0}"
+GATE_LR_MULT="${GATE_LR_MULT:-40.0}"
+ENTRY_AUX_LR_MULT="${ENTRY_AUX_LR_MULT:-3.0}"
+ENTRY_GS_BIAS="${ENTRY_GS_BIAS:--2.0}"
 # The spec stays three-pass so the bundle keeps the shape Round 1's had (known to export, validate and serve);
 # the curriculum trains depth 2 only.
 MAX_TRAIN_PASSES="${MAX_TRAIN_PASSES:-3}"
@@ -270,6 +272,8 @@ PYTHONPATH=/workspace/mlx-stq-trainer/src "${PY}" /workspace/mlx-stq-trainer/too
   --depth-curriculum "${DEPTH_CURRICULUM}" \
   --phase-a-steps "${PHASE_A_STEPS}" \
   --phase-a-gate-lr-mult "${PHASE_A_GATE_LR_MULT}" \
+  --entry-gs-bias "${ENTRY_GS_BIAS}" \
+  --entry-aux-lr-mult "${ENTRY_AUX_LR_MULT}" \
   --anchor-dropout "${ANCHOR_DROPOUT}" \
   --freeze-coda-layers "${FREEZE_CODA_LAYERS}" \
   --deep-sup-weights "${DEEP_SUP_WEIGHTS}" \
